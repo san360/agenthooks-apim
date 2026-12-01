@@ -1,0 +1,12 @@
+.venv
+.git
+.azure
+.data
+.env
+__pycache__
+.pytest_cache
+.playwright-mcp
+tests
+docs
+infra
+scripts

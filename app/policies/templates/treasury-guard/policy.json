@@ -1,0 +1,61 @@
+{
+  "agent_control_specification_version": "0.4.0-alpha.1",
+  "metadata": {
+    "name": "treasury-guard",
+    "description": "Treasury agent guard: approved models only at startup, content safety on input, single tool call per model response, internal transfers with an approval band, PII redaction on output and a tool-call budget at shutdown."
+  },
+  "policies": {
+    "treasury-guard": { "type": "rego", "query": "data.treasury_guard.verdict" }
+  },
+  "annotators": {
+    "safety": {
+      "type": "classifier",
+      "classifier": "content_safety",
+      "categories": ["Hate", "SelfHarm", "Sexual", "Violence", "PromptInjection"]
+    },
+    "privacy": {
+      "type": "classifier",
+      "classifier": "content_safety",
+      "categories": ["PersonallyIdentifiableInformation"]
+    }
+  },
+  "intervention_points": {
+    "agent_startup": {
+      "policy_target": "$snap.agent_init",
+      "policy_target_kind": "agent_init",
+      "policy": { "id": "treasury-guard" }
+    },
+    "input": {
+      "policy_target": "$snap.input",
+      "policy_target_kind": "user_input",
+      "policy": { "id": "treasury-guard" },
+      "annotations": { "safety": { "from": "$snap.input.content" } }
+    },
+    "post_model_call": {
+      "policy_target": "$snap.response",
+      "policy_target_kind": "model_response",
+      "policy": { "id": "treasury-guard" }
+    },
+    "pre_tool_call": {
+      "policy_target": "$snap.tool_call.args",
+      "policy_target_kind": "tool_args",
+      "tool_name_from": "$snap.tool_call.name",
+      "policy": { "id": "treasury-guard" }
+    },
+    "output": {
+      "policy_target": "$snap.output",
+      "policy_target_kind": "assistant_output",
+      "policy": { "id": "treasury-guard" },
+      "annotations": { "privacy": { "from": "$snap.output.content" } }
+    },
+    "agent_shutdown": {
+      "policy_target": "$snap.summary",
+      "policy_target_kind": "agent_summary",
+      "policy": { "id": "treasury-guard" }
+    }
+  },
+  "tools": {
+    "transfer_funds": { "type": "write", "description": "Transfer funds between accounts.", "security_labels": ["financial_write"] },
+    "lookup_order": { "type": "read", "description": "Look up an order.", "security_labels": ["readonly"] }
+  }
+}

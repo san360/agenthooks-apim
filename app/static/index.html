@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agent Hooks control plane</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header>
+  <div class="brand"><span class="logo">⛨</span> Agent Hooks control plane
+    <small>Foundry Agent Controls · APIM · multi-tenant</small></div>
+  <nav id="tabs">
+    <button data-tab="overview" class="active">Overview</button>
+    <button data-tab="policies">Policies</button>
+    <button data-tab="playground">Playground</button>
+    <button data-tab="approvals">Approvals <span id="apBadge" class="badge hidden"></span></button>
+    <button data-tab="monitor">Monitoring</button>
+    <button data-tab="tenants">Tenants</button>
+  </nav>
+  <div class="key"><input id="adminKey" type="password" placeholder="admin key" autocomplete="off"></div>
+</header>
+
+<main>
+  <!-- OVERVIEW -->
+  <section id="overview" class="tab active">
+    <div class="grid cards" id="statusCards"></div>
+    <div class="panel">
+      <h2>Interception-point coverage <small>active policy version per agent · ✓ bound · ◎ annotators · – not bound</small></h2>
+      <div class="scroll"><table id="coverage"></table></div>
+    </div>
+    <div class="panel">
+      <h2>Interception points</h2>
+      <div id="pointsInfo" class="points"></div>
+    </div>
+  </section>
+
+  <!-- POLICIES -->
+  <section id="policies" class="tab">
+    <div class="row">
+      <label>Agent <select id="polAgent"></select></label>
+      <label>Template <select id="polTemplate"></select></label>
+      <button id="loadTemplate" class="ghost">Load template into editor</button>
+      <span class="spacer"></span>
+      <button id="validateBtn">Validate</button>
+      <input id="versionNote" placeholder="version note" class="note">
+      <button id="saveVersion" class="primary">Save as new version</button>
+    </div>
+    <div class="split">
+      <div class="panel">
+        <h2>Agent settings</h2>
+        <div class="form" id="agentForm">
+          <label>Engine
+            <select name="engine"><option value="local">local (in-process Rego)</option>
+              <option value="hosted">hosted (API + local lifecycle/model hooks)</option>
+              <option value="hybrid">hybrid (both, most restrictive)</option></select></label>
+          <label>Run mode
+            <select name="run_mode"><option value="host-loop">host-loop (app owns loop)</option>
+              <option value="foundry-agent">foundry-agent (Responses API)</option></select></label>
+          <label>On engine error
+            <select name="on_error"><option value="deny">deny (fail closed)</option>
+              <option value="continue">continue (fail open, flagged)</option></select></label>
+          <label>Tools <div id="toolChecks" class="checks"></div></label>
+          <label class="wide">Instructions <textarea name="instructions" rows="4"></textarea></label>
+          <div class="row"><button id="saveAgent">Save settings</button>
+            <button id="foundrySync" class="ghost">Sync to Foundry agent</button>
+            <span id="foundryInfo" class="muted"></span></div>
+        </div>
+        <h2>Versions</h2>
+        <table id="versions"></table>
+      </div>
+      <div class="panel">
+        <h2>Policy editor <small>ACS manifest + Rego (same artifacts are published to Foundry)</small></h2>
+        <div class="editor-tabs" id="editorTabs"></div>
+        <textarea id="editor" spellcheck="false"></textarea>
+        <div id="validation" class="validation"></div>
+      </div>
+    </div>
+    <div class="panel">
+      <h2>Test an interception point <small>real annotators (Content Safety, Prompt Shields, Language PII) against the editor's draft</small></h2>
+      <div class="row">
+        <label>Point <select id="testPoint"></select></label>
+        <label>Tool <select id="testTool"></select></label>
+        <button id="samplePayload" class="ghost">Sample target</button>
+        <button id="runTest" class="primary">Evaluate</button>
+      </div>
+      <div class="split">
+        <textarea id="testTarget" rows="9" spellcheck="false"></textarea>
+        <pre id="testResult" class="result"></pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- PLAYGROUND -->
+  <section id="playground" class="tab">
+    <div class="panel">
+      <div class="row">
+        <label>Agent <select id="runAgent"></select></label>
+        <label>Channel <select id="runChannel"><option value="app">App (direct)</option>
+          <option value="apim">Through APIM gateway</option></select></label>
+        <label>Run mode <select id="runMode"><option value="">agent default</option>
+          <option value="host-loop">host-loop</option><option value="foundry-agent">foundry-agent</option></select></label>
+      </div>
+      <div class="presets" id="presets"></div>
+      <div class="row">
+        <textarea id="runMessage" rows="3" placeholder="Ask the agent…"></textarea>
+        <button id="runBtn" class="primary big">Run</button>
+      </div>
+    </div>
+    <div class="split">
+      <div class="panel">
+        <h2>Answer <span id="runStatus" class="pill"></span></h2>
+        <div id="runOutput" class="answer muted">No run yet.</div>
+        <div id="runMeta" class="muted small"></div>
+      </div>
+      <div class="panel">
+        <h2>Interception timeline</h2>
+        <ol id="timeline" class="timeline"></ol>
+      </div>
+    </div>
+  </section>
+
+  <!-- APPROVALS -->
+  <section id="approvals" class="tab">
+    <div class="panel">
+      <h2>Pending and past approvals <small>approvals are bound to the sha256 identity of the reviewed context</small></h2>
+      <table id="approvalTable"></table>
+    </div>
+  </section>
+
+  <!-- MONITORING -->
+  <section id="monitor" class="tab">
+    <div class="row">
+      <label>Tenant <select id="monTenant"><option value="">all tenants</option></select></label>
+      <label>Point <select id="monPoint"><option value="">all points</option></select></label>
+      <label>Decision <select id="monDecision"><option value="">any</option><option>allow</option>
+        <option>deny</option><option>transform</option></select></label>
+      <button id="monRefresh">Refresh</button>
+      <label class="inline"><input type="checkbox" id="monAuto"> auto-refresh</label>
+    </div>
+    <div class="grid cards" id="statCards"></div>
+    <div class="split">
+      <div class="panel"><h2>Decisions by point</h2><div id="byPoint"></div></div>
+      <div class="panel"><h2>Decisions by tenant / agent</h2><div id="byAgent"></div>
+        <h2>Top reasons</h2><div id="reasons"></div></div>
+    </div>
+    <div class="panel"><h2>Runs</h2><div class="scroll"><table id="runsTable"></table></div></div>
+    <div class="panel"><h2>Interception records <small>payload-free: identities, decisions, signals</small></h2>
+      <div class="scroll"><table id="recordsTable"></table></div></div>
+  </section>
+
+  <!-- TENANTS -->
+  <section id="tenants" class="tab">
+    <div class="split">
+      <div class="panel">
+        <h2>Add tenant</h2>
+        <div class="form" id="tenantForm">
+          <label>Id (slug) <input name="id" placeholder="northwind-health"></label>
+          <label>Name <input name="name" placeholder="Northwind Health"></label>
+          <label class="wide">Description <input name="description"></label>
+          <label class="wide">Agent Controls endpoint (optional, per-tenant isolation)
+            <input name="agent_controls_endpoint" placeholder="https://<account>.cognitiveservices.azure.com"></label>
+          <button id="addTenant" class="primary">Add tenant</button>
+        </div>
+      </div>
+      <div class="panel">
+        <h2>Add agent</h2>
+        <div class="form" id="newAgentForm">
+          <label>Tenant <select name="tenant" id="newAgentTenant"></select></label>
+          <label>Id (slug) <input name="id" placeholder="claims-agent"></label>
+          <label>Name <input name="name"></label>
+          <label>Policy template <select name="template" id="newAgentTemplate"></select></label>
+          <label>Tools <div id="newAgentTools" class="checks"></div></label>
+          <label class="wide">Instructions <textarea name="instructions" rows="3"></textarea></label>
+          <button id="addAgent" class="primary">Create agent</button>
+        </div>
+      </div>
+    </div>
+    <div class="panel"><h2>Tenants</h2><div id="tenantList"></div></div>
+  </section>
+</main>
+<div id="toast"></div>
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>

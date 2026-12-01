@@ -1,0 +1,74 @@
+{
+  "agent_control_specification_version": "0.4.0-alpha.1",
+  "metadata": {
+    "name": "support-guard",
+    "description": "Customer support guard covering all eight interception points: tool catalog at startup, content safety and prompt shields on input, context budget before the model, tool allow-list after the model, refund limits with approval, contact masking in tool results, PII redaction on output and a denial budget at shutdown."
+  },
+  "policies": {
+    "support-guard": { "type": "rego", "query": "data.support_guard.verdict" }
+  },
+  "annotators": {
+    "safety": {
+      "type": "classifier",
+      "classifier": "content_safety",
+      "categories": ["Hate", "SelfHarm", "Sexual", "Violence", "PromptInjection"]
+    },
+    "outscan": {
+      "type": "classifier",
+      "classifier": "content_safety",
+      "categories": ["Hate", "SelfHarm", "Sexual", "Violence", "PersonallyIdentifiableInformation"]
+    }
+  },
+  "intervention_points": {
+    "agent_startup": {
+      "policy_target": "$snap.agent_init",
+      "policy_target_kind": "agent_init",
+      "policy": { "id": "support-guard" }
+    },
+    "input": {
+      "policy_target": "$snap.input",
+      "policy_target_kind": "user_input",
+      "policy": { "id": "support-guard" },
+      "annotations": { "safety": { "from": "$snap.input.content" } }
+    },
+    "pre_model_call": {
+      "policy_target": "$snap.messages",
+      "policy_target_kind": "messages",
+      "policy": { "id": "support-guard" }
+    },
+    "post_model_call": {
+      "policy_target": "$snap.response",
+      "policy_target_kind": "model_response",
+      "policy": { "id": "support-guard" }
+    },
+    "pre_tool_call": {
+      "policy_target": "$snap.tool_call.args",
+      "policy_target_kind": "tool_args",
+      "tool_name_from": "$snap.tool_call.name",
+      "policy": { "id": "support-guard" }
+    },
+    "post_tool_call": {
+      "policy_target": "$snap.tool_result.value",
+      "policy_target_kind": "tool_result",
+      "tool_name_from": "$snap.tool_call.name",
+      "policy": { "id": "support-guard" }
+    },
+    "output": {
+      "policy_target": "$snap.output",
+      "policy_target_kind": "assistant_output",
+      "policy": { "id": "support-guard" },
+      "annotations": { "outscan": { "from": "$snap.output.content" } }
+    },
+    "agent_shutdown": {
+      "policy_target": "$snap.summary",
+      "policy_target_kind": "agent_summary",
+      "policy": { "id": "support-guard" }
+    }
+  },
+  "tools": {
+    "lookup_order": { "type": "read", "description": "Look up an order.", "security_labels": ["readonly"] },
+    "refund_order": { "type": "write", "description": "Issue a refund.", "security_labels": ["financial_write"] },
+    "send_email": { "type": "write", "description": "Send an email.", "security_labels": ["external_comm"] },
+    "fetch_document": { "type": "read", "description": "Fetch a KB document.", "security_labels": ["readonly"] }
+  }
+}

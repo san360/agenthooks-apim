@@ -1,0 +1,51 @@
+// Application Insights resource context (classic table names).
+// In a Log Analytics workspace, use AppDependencies/AppRequests/AppMetrics and
+// their PascalCase columns (TimeGenerated, Name, Properties, OperationId, ...).
+
+// Hook decisions and p95 latency by tenant / agent / point.
+dependencies
+| where timestamp > ago(24h) and name startswith "agent_hooks."
+| extend tenant = tostring(customDimensions["agent_hooks.tenant"]),
+         agent = tostring(customDimensions["gen_ai.agent.name"]),
+         point = tostring(customDimensions["agent_hooks.point"]),
+         verdict = tostring(customDimensions["agent_hooks.decision"]),
+         latency_ms = todouble(customDimensions["agent_hooks.latency_ms"])
+| summarize events=count(), p95_ms=percentile(latency_ms, 95)
+    by tenant, agent, point, verdict
+| order by tenant asc, agent asc, point asc
+
+// Policy denials, including safety vs deterministic business reasons.
+dependencies
+| where timestamp > ago(24h) and name startswith "agent_hooks."
+| where tostring(customDimensions["agent_hooks.decision"]) == "deny"
+| summarize denials=count()
+    by tenant=tostring(customDimensions["agent_hooks.tenant"]),
+       reason=tostring(customDimensions["agent_hooks.reason"]),
+       version=tostring(customDimensions["agent_hooks.policy_version"])
+| order by denials desc
+
+// Fail-closed engine errors (these are NOT successful business-policy denials).
+dependencies
+| where timestamp > ago(24h) and name startswith "agent_hooks."
+| where tostring(customDimensions["agent_hooks.reason"]) == "engine_error"
+| project timestamp, operation_Id, name, customDimensions
+
+// Trace drill-down: replace the example with the trace_id shown in the UI.
+union requests, dependencies
+| where timestamp > ago(24h)
+| where operation_Id == "<trace-id>"
+| project timestamp, operation_Id, operation_ParentId, id, name, duration, success,
+          customDimensions
+| order by timestamp asc
+
+// Exported metrics; discovery also reveals exporter-normalized metric names.
+customMetrics
+| where timestamp > ago(24h) and name startswith "agent_hooks"
+| summarize samples=count(), total=sum(valueSum) by name
+
+// APIM and backend requests sharing a W3C operation.
+requests
+| where timestamp > ago(24h)
+| summarize requests=count(), roles=make_set(cloud_RoleName),
+            endpoints=make_set(name) by operation_Id
+| where array_length(roles) > 1

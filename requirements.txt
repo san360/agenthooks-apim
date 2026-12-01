@@ -1,0 +1,13 @@
+fastapi==0.165.0
+uvicorn[standard]==0.54.0
+httpx==0.28.1
+pydantic==2.14.4
+aiohttp>=3.10
+azure-identity==1.27.0
+azure-ai-projects==2.11.0
+azure-storage-blob==12.31.1
+openai==3.59.0
+regopy==1.5.2
+azure-monitor-opentelemetry==1.8.12
+opentelemetry-sdk==1.45.2
+opentelemetry-instrumentation-fastapi==0.66b2
