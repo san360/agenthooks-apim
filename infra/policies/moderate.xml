@@ -1,0 +1,122 @@
+<!-- Shared fragment: evaluate one intervention point with hosted Agent Controls (Unified Moderate).
+     Inputs (variables): umPoint, umContent, tenant, agent, route, api; for tool points umTool, umToolCallId,
+     and for post_tool_call umToolArgs, umToolIsError.
+     Outputs: umDecision (allow | deny | transform | error), umRecord (JSON), umTransformed (string), decisions (JSON array).
+     Fails closed: any service error or inconsistent verdict yields decision "error". -->
+<set-variable name="umStart" value="@(DateTime.UtcNow)" />
+<set-variable name="umSeq" value="@(context.Variables.GetValueOrDefault<int>("umSeq", 0) + 1)" />
+<send-request mode="new" response-variable-name="umResp" timeout="20" ignore-error="true">
+  <set-url>{{agent-controls-endpoint}}/contentsafety/content:unifiedModerate?api-version=2026-09-01-preview</set-url>
+  <set-method>POST</set-method>
+  <set-header name="Content-Type" exists-action="override">
+    <value>application/json</value>
+  </set-header>
+  <set-body>@{
+    var route = JObject.Parse((string)context.Variables["route"]);
+    var point = (string)context.Variables["umPoint"];
+    var ext = new JObject(
+      new JProperty("tenant_id", (string)context.Variables["tenant"]),
+      new JProperty("gateway", "apim"),
+      new JProperty("apim_request_id", context.RequestId.ToString()));
+    var req = new JObject(
+      new JProperty("policyId", (string)route["p"]),
+      new JProperty("source", point),
+      new JProperty("content", (string)context.Variables["umContent"]),
+      new JProperty("context", new JObject(
+        new JProperty("agentId", (string)context.Variables["tenant"] + "/" + (string)context.Variables["agent"]),
+        new JProperty("sessionId", context.Variables.GetValueOrDefault<string>("session", context.RequestId.ToString())),
+        new JProperty("sequence", (int)context.Variables["umSeq"]),
+        new JProperty("extensions", ext.ToString(Newtonsoft.Json.Formatting.None)))));
+    if (point == "pre_tool_call" || point == "post_tool_call") {
+      req["toolName"] = (string)context.Variables["umTool"];
+      req["toolCallId"] = (string)context.Variables["umToolCallId"];
+    }
+    if (point == "post_tool_call") {
+      req["toolArguments"] = (string)context.Variables["umToolArgs"];
+      req["toolResultIsError"] = (bool)context.Variables["umToolIsError"];
+    }
+    return req.ToString(Newtonsoft.Json.Formatting.None);
+  }</set-body>
+  <authentication-managed-identity resource="https://cognitiveservices.azure.com" />
+</send-request>
+<set-variable name="umRecord" value="@{
+    var route = JObject.Parse((string)context.Variables["route"]);
+    var resp = context.Variables.GetValueOrDefault<IResponse>("umResp");
+    string decision = "error";
+    string reason = "agent_controls_unavailable";
+    string message = "Agent Controls did not return a verdict; the gateway fails closed.";
+    string content = "";
+    if (resp != null && resp.StatusCode == 200) {
+      var b = resp.Body.As<JObject>(preserveContent: true);
+      var acs = b["acsVerdict"] as JObject;
+      string d = acs == null ? null : (string)acs["decision"];
+      string v = (string)b["verdict"];
+      bool known = d == "allow" || d == "deny" || d == "transform";
+      bool consistent = (v == "allowed" || v == "blocked") && ((v == "blocked") == (d == "deny"));
+      var c = b["content"];
+      if (known && consistent && (d != "transform" || (c != null && c.Type != JTokenType.Null))) {
+        decision = d;
+        reason = (string)acs["reason"] ?? "";
+        message = (string)acs["message"] ?? "";
+        if (d == "transform") {
+          content = c.Type == JTokenType.String ? (string)c : c.ToString(Newtonsoft.Json.Formatting.None);
+        }
+      } else {
+        reason = "invalid_verdict";
+        message = "Agent Controls returned an inconsistent verdict; the gateway fails closed.";
+      }
+    } else if (resp != null) {
+      reason = "agent_controls_http_" + resp.StatusCode.ToString();
+      string detail = resp.Body.As<string>(preserveContent: true) ?? "";
+      message = detail.Length > 200 ? detail.Substring(0, 200) : detail;
+      // The agent's policy has no rule set for this point: nothing to enforce, so it passes.
+      if (resp.StatusCode == 400 && detail.Contains("does not govern requested source")) {
+        decision = "allow";
+        reason = "not_governed";
+        message = "The agent policy does not govern this point.";
+      }
+    }
+    var point = (string)context.Variables["umPoint"];
+    var rec = new JObject(
+      new JProperty("point", point),
+      new JProperty("decision", decision),
+      new JProperty("reason", reason),
+      new JProperty("message", message),
+      new JProperty("tenant", (string)context.Variables["tenant"]),
+      new JProperty("agent", (string)context.Variables["agent"]),
+      new JProperty("policy", (string)route["p"]),
+      new JProperty("version", route["v"]),
+      new JProperty("latency_ms", Math.Round((DateTime.UtcNow - (DateTime)context.Variables["umStart"]).TotalMilliseconds, 1)),
+      new JProperty("tool", point.EndsWith("_tool_call") ? (string)context.Variables["umTool"] : null),
+      new JProperty("request_id", context.RequestId.ToString()),
+      new JProperty("api", (string)context.Variables["api"]),
+      new JProperty("transformed", decision == "transform"),
+      new JProperty("content", content));
+    return rec.ToString(Newtonsoft.Json.Formatting.None);
+  }" />
+<set-variable name="umDecision" value="@((string)JObject.Parse((string)context.Variables["umRecord"])["decision"])" />
+<set-variable name="umTransformed" value="@((string)JObject.Parse((string)context.Variables["umRecord"])["content"])" />
+<set-variable name="umRecord" value="@{
+    var rec = JObject.Parse((string)context.Variables["umRecord"]);
+    rec.Remove("content");
+    return rec.ToString(Newtonsoft.Json.Formatting.None);
+  }" />
+<set-variable name="decisions" value="@{
+    var arr = JArray.Parse(context.Variables.GetValueOrDefault<string>("decisions", "[]"));
+    arr.Add(JObject.Parse((string)context.Variables["umRecord"]));
+    return arr.ToString(Newtonsoft.Json.Formatting.None);
+  }" />
+<trace source="agent-controls" severity="information">
+  <message>@((string)context.Variables["umRecord"])</message>
+</trace>
+<send-one-way-request mode="new" timeout="10">
+  <set-url>{{agenthooks-app-url}}/api/gateway/decisions</set-url>
+  <set-method>POST</set-method>
+  <set-header name="Content-Type" exists-action="override">
+    <value>application/json</value>
+  </set-header>
+  <set-header name="x-apim-secret" exists-action="override">
+    <value>{{agenthooks-shared-secret}}</value>
+  </set-header>
+  <set-body>@("[" + (string)context.Variables["umRecord"] + "]")</set-body>
+</send-one-way-request>

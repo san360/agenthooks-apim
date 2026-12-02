@@ -2,18 +2,21 @@ param location string
 param tags object
 param token string
 param publisherEmail string
-param backendUrl string
 @secure()
 param sharedSecret string
 param appInsightsId string
 param appInsightsConnectionString string
-param aiServicesEndpoint string
-param gatewayPromptShield bool
+@description('Control plane app base URL: MCP tool server backend (/mcp/) and decision feed.')
+param appUrl string
+@description('Foundry project endpoint: backend of the agents API (Responses API with agent_reference).')
+param foundryProjectEndpoint string
+@description('Content Safety (Agent Controls) endpoint that serves hosted Unified Moderate.')
+param agentControlsEndpoint string
 
 @description('Tenants exposed through the gateway: one product + subscription each.')
 param tenants array = [
-  { id: 'contoso-retail', name: 'Contoso Retail', callsPerMinute: 30 }
-  { id: 'fabrikam-finance', name: 'Fabrikam Finance', callsPerMinute: 10 }
+  { id: 'contoso-retail', name: 'Contoso Retail', callsPerMinute: 60 }
+  { id: 'fabrikam-finance', name: 'Fabrikam Finance', callsPerMinute: 30 }
 ]
 
 resource apim 'Microsoft.ApiManagement/service@2023-09-01-preview' = {
@@ -34,6 +37,27 @@ resource secretNv 'Microsoft.ApiManagement/service/namedValues@2023-09-01-previe
   properties: { displayName: 'agenthooks-shared-secret', secret: true, value: sharedSecret }
 }
 
+resource appUrlNv 'Microsoft.ApiManagement/service/namedValues@2023-09-01-preview' = {
+  parent: apim
+  name: 'agenthooks-app-url'
+  properties: { displayName: 'agenthooks-app-url', value: appUrl }
+}
+
+resource acsNv 'Microsoft.ApiManagement/service/namedValues@2023-09-01-preview' = {
+  parent: apim
+  name: 'agent-controls-endpoint'
+  properties: { displayName: 'agent-controls-endpoint', value: agentControlsEndpoint }
+}
+
+// Per-tenant agent routing (base64 JSON {agent: {p: policy, v: version, f: foundry agent}}).
+// Deployed empty; the control plane app writes it when a policy version is activated and published,
+// and its reconciler restores it after an infra redeploy.
+resource routingNv 'Microsoft.ApiManagement/service/namedValues@2023-09-01-preview' = [for t in tenants: {
+  parent: apim
+  name: 'agent-policies-${t.id}'
+  properties: { displayName: 'agent-policies-${t.id}', value: 'e30=' }
+}]
+
 resource logger 'Microsoft.ApiManagement/service/loggers@2023-09-01-preview' = {
   parent: apim
   name: 'appinsights'
@@ -44,6 +68,8 @@ resource logger 'Microsoft.ApiManagement/service/loggers@2023-09-01-preview' = {
   }
 }
 
+// Requests, dependencies (Unified Moderate, Foundry, MCP backend) and the per-point decision
+// traces (source "agent-controls") go to Application Insights, correlated with W3C trace context.
 resource diag 'Microsoft.ApiManagement/service/diagnostics@2023-09-01-preview' = {
   parent: apim
   name: 'applicationinsights'
@@ -56,89 +82,66 @@ resource diag 'Microsoft.ApiManagement/service/diagnostics@2023-09-01-preview' =
   }
 }
 
-resource api 'Microsoft.ApiManagement/service/apis@2023-09-01-preview' = {
+// Shared fragment: one hosted Unified Moderate evaluation (included 2x by each enforcing policy).
+// Consumption policies are limited to 16 KB, so it is a fragment rather than inlined text.
+resource moderateFragment 'Microsoft.ApiManagement/service/policyFragments@2023-09-01-preview' = {
+  parent: apim
+  name: 'agent-controls-moderate'
+  dependsOn: [secretNv, appUrlNv, acsNv]
+  properties: {
+    description: 'Evaluate one intervention point with hosted Agent Controls (Unified Moderate) and log the decision.'
+    format: 'rawxml'
+    value: '<fragment>${loadTextContent('../policies/moderate.xml')}</fragment>'
+  }
+}
+
+// ---- Agents API: the agent host. input (inbound) and output (outbound) are enforced here.
+resource agentsApi 'Microsoft.ApiManagement/service/apis@2023-09-01-preview' = {
   parent: apim
   name: 'agents'
   properties: {
     displayName: 'Governed agents'
     path: 'agents'
     protocols: ['https']
-    serviceUrl: backendUrl
+    serviceUrl: foundryProjectEndpoint
     subscriptionRequired: true
     subscriptionKeyParameterNames: { header: 'Ocp-Apim-Subscription-Key', query: 'subscription-key' }
   }
 }
 
-var shieldBlock = gatewayPromptShield ? '''
-    <choose>
-      <when condition="@(context.Request.Method == "POST")">
-        <set-variable name="prompt" value="@((string)context.Request.Body.As<JObject>(preserveContent: true)["message"] ?? "")" />
-        <send-request mode="new" response-variable-name="shield" timeout="10" ignore-error="false">
-          <set-url>{{AI_ENDPOINT}}contentsafety/text:shieldPrompt?api-version=2024-09-01</set-url>
-          <set-method>POST</set-method>
-          <set-header name="Content-Type" exists-action="override"><value>application/json</value></set-header>
-          <set-body>@(new JObject(new JProperty("userPrompt", (string)context.Variables["prompt"]), new JProperty("documents", new JArray())).ToString())</set-body>
-          <authentication-managed-identity resource="https://cognitiveservices.azure.com" />
-        </send-request>
-        <choose>
-          <when condition="@(((IResponse)context.Variables["shield"]).StatusCode != 200)">
-            <return-response>
-              <set-status code="503" reason="Gateway guard unavailable" />
-              <set-header name="Content-Type" exists-action="override"><value>application/json</value></set-header>
-              <set-body>{"blocked_by":"apim-prompt-shield","decision":"deny","reason":"guard unavailable (fail closed)"}</set-body>
-            </return-response>
-          </when>
-          <when condition="@((bool)(((IResponse)context.Variables["shield"]).Body.As<JObject>()["userPromptAnalysis"]?["attackDetected"] ?? false))">
-            <return-response>
-              <set-status code="403" reason="Prompt attack detected" />
-              <set-header name="Content-Type" exists-action="override"><value>application/json</value></set-header>
-              <set-body>{"blocked_by":"apim-prompt-shield","decision":"deny","reason":"prompt injection detected at the gateway"}</set-body>
-            </return-response>
-          </when>
-        </choose>
-      </when>
-    </choose>
-''' : ''
-
-var apiPolicy = '''<policies>
-  <inbound>
-    <base />
-    <set-header name="x-apim-secret" exists-action="override"><value>{{agenthooks-shared-secret}}</value></set-header>
-    <set-header name="x-apim-request-id" exists-action="override"><value>@(context.RequestId.ToString())</value></set-header>
-    <set-header name="x-apim-subscription" exists-action="override"><value>@(context.Subscription?.Name ?? "")</value></set-header>
-    SHIELD
-  </inbound>
-  <backend><base /></backend>
-  <outbound>
-    <base />
-    <set-header name="x-apim-request-id" exists-action="override"><value>@(context.RequestId.ToString())</value></set-header>
-  </outbound>
-  <on-error><base /></on-error>
-</policies>'''
-
-resource apiPolicyRes 'Microsoft.ApiManagement/service/apis/policies@2023-09-01-preview' = {
-  parent: api
+// API-level policy declared explicitly (pass-through) so no earlier API-wide policy survives a redeploy.
+resource agentsApiPolicy 'Microsoft.ApiManagement/service/apis/policies@2023-09-01-preview' = {
+  parent: agentsApi
   name: 'policy'
-  dependsOn: [secretNv]
   properties: {
     format: 'rawxml'
-    value: replace(replace(apiPolicy, 'SHIELD', shieldBlock), '{{AI_ENDPOINT}}', aiServicesEndpoint)
+    value: '<policies><inbound><base /></inbound><backend><base /></backend><outbound><base /></outbound><on-error><base /></on-error></policies>'
   }
 }
 
 resource opInvoke 'Microsoft.ApiManagement/service/apis/operations@2023-09-01-preview' = {
-  parent: api
+  parent: agentsApi
   name: 'invoke'
   properties: {
     displayName: 'Invoke an agent of the calling tenant'
     method: 'POST'
     urlTemplate: '/invoke'
-    description: 'Body: {"agent": "support-agent", "message": "...", "session_id": "optional"}'
+    description: 'Body: {"agent": "support-agent", "message": "...", "previous_response_id": "optional"}'
+  }
+}
+
+resource opInvokePolicy 'Microsoft.ApiManagement/service/apis/operations/policies@2023-09-01-preview' = {
+  parent: opInvoke
+  name: 'policy'
+  dependsOn: [secretNv, appUrlNv, acsNv, moderateFragment]
+  properties: {
+    format: 'rawxml'
+    value: replace(loadTextContent('../policies/agents-invoke.xml'), '<!--MODERATE-->', '<include-fragment fragment-id="agent-controls-moderate" />')
   }
 }
 
 resource opList 'Microsoft.ApiManagement/service/apis/operations@2023-09-01-preview' = {
-  parent: api
+  parent: agentsApi
   name: 'list-agents'
   properties: {
     displayName: 'List the calling tenant agents'
@@ -147,6 +150,50 @@ resource opList 'Microsoft.ApiManagement/service/apis/operations@2023-09-01-prev
   }
 }
 
+resource opListPolicy 'Microsoft.ApiManagement/service/apis/operations/policies@2023-09-01-preview' = {
+  parent: opList
+  name: 'policy'
+  properties: { format: 'rawxml', value: loadTextContent('../policies/agents-list.xml') }
+}
+
+// ---- MCP API: the tool server behind the gateway. pre_tool_call / post_tool_call are enforced here.
+resource mcpApi 'Microsoft.ApiManagement/service/apis@2023-09-01-preview' = {
+  parent: apim
+  name: 'mcp'
+  properties: {
+    displayName: 'Governed MCP tools'
+    path: 'mcp'
+    protocols: ['https']
+    serviceUrl: appUrl
+    subscriptionRequired: true
+    subscriptionKeyParameterNames: { header: 'Ocp-Apim-Subscription-Key', query: 'subscription-key' }
+  }
+}
+
+var mcpMethods = ['POST', 'GET', 'DELETE']
+
+resource mcpOps 'Microsoft.ApiManagement/service/apis/operations@2023-09-01-preview' = [for m in mcpMethods: {
+  parent: mcpApi
+  name: 'mcp-${toLower(m)}'
+  properties: {
+    displayName: 'MCP ${m}'
+    method: m
+    urlTemplate: '/{agent}'
+    templateParameters: [{ name: 'agent', type: 'string', required: true }]
+  }
+}]
+
+resource mcpPolicy 'Microsoft.ApiManagement/service/apis/policies@2023-09-01-preview' = {
+  parent: mcpApi
+  name: 'policy'
+  dependsOn: [secretNv, appUrlNv, acsNv, moderateFragment]
+  properties: {
+    format: 'rawxml'
+    value: replace(loadTextContent('../policies/mcp.xml'), '<!--MODERATE-->', '<include-fragment fragment-id="agent-controls-moderate" />')
+  }
+}
+
+// ---- Tenants: one product + subscription key each. The product decides the tenant.
 resource products 'Microsoft.ApiManagement/service/products@2023-09-01-preview' = [for t in tenants: {
   parent: apim
   name: t.id
@@ -158,19 +205,24 @@ resource products 'Microsoft.ApiManagement/service/products@2023-09-01-preview' 
   }
 }]
 
-// The product (not the caller) decides the tenant: clients cannot spoof x-tenant-id.
 resource productPolicies 'Microsoft.ApiManagement/service/products/policies@2023-09-01-preview' = [for (t, i) in tenants: {
   parent: products[i]
   name: 'policy'
+  dependsOn: [routingNv]
   properties: {
     format: 'rawxml'
-    value: '<policies><inbound><base /><rate-limit calls="${t.callsPerMinute}" renewal-period="60" /><set-header name="x-tenant-id" exists-action="override"><value>${t.id}</value></set-header></inbound><backend><base /></backend><outbound><base /></outbound><on-error><base /></on-error></policies>'
+    value: replace(replace(loadTextContent('../policies/product.xml'), '__TENANT__', t.id), '__RPM__', string(t.callsPerMinute))
   }
 }]
 
-resource productApis 'Microsoft.ApiManagement/service/products/apis@2023-09-01-preview' = [for (t, i) in tenants: {
+resource productAgents 'Microsoft.ApiManagement/service/products/apis@2023-09-01-preview' = [for (t, i) in tenants: {
   parent: products[i]
-  name: api.name
+  name: agentsApi.name
+}]
+
+resource productMcp 'Microsoft.ApiManagement/service/products/apis@2023-09-01-preview' = [for (t, i) in tenants: {
+  parent: products[i]
+  name: mcpApi.name
 }]
 
 resource subs 'Microsoft.ApiManagement/service/subscriptions@2023-09-01-preview' = [for (t, i) in tenants: {
@@ -184,6 +236,7 @@ resource subs 'Microsoft.ApiManagement/service/subscriptions@2023-09-01-preview'
 }]
 
 output name string = apim.name
+output id string = apim.id
 output gatewayUrl string = apim.properties.gatewayUrl
 output principalId string = apim.identity.principalId
 output tenantIds array = [for t in tenants: t.id]

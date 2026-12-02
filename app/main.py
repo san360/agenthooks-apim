@@ -1,8 +1,15 @@
-"""FastAPI app: policy management UI/API, agent invocation (app + APIM channels),
-approvals, monitoring and coverage."""
+"""FastAPI app.
+
+Control plane: author, validate, version, activate and publish Agent Controls policies
+(ARM raiPolicies/raiRegos) and point the APIM gateway at each agent's active policy.
+Data plane helpers: a Playground that calls agents *through APIM*, the MCP tool server
+(only reachable through APIM) and the gateway decision feed for monitoring.
+"""
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import hmac
 import logging
 import time
@@ -21,31 +28,50 @@ from app.telemetry import setup_telemetry
 
 setup_telemetry()
 
+from app import gateway_feed  # noqa: E402
 from app.agent import foundry  # noqa: E402
-from app.agent.runner import run_agent  # noqa: E402
-from app.agent.tools import TOOL_SCHEMAS, run_tool  # noqa: E402
-from app.hooks.engine import EngineError, LocalEngine, validate_manifest  # noqa: E402
-from app.hooks.host import HookHost  # noqa: E402
-from app.hooks.identity import context_identity  # noqa: E402
-from app.hooks.points import DESCRIPTIONS, HOSTED_DOCUMENTED, POINTS, TARGETS  # noqa: E402
-from app.hooks.records import recorder  # noqa: E402
-from app.store import publisher  # noqa: E402
+from app.agent.tools import TOOL_SCHEMAS  # noqa: E402
+from app.hooks.points import DESCRIPTIONS, ENFORCED_AT, NOT_COVERED, POINTS, TARGETS, validate_manifest  # noqa: E402
+from app.mcp_server import build_app as build_mcp, server as mcp_server  # noqa: E402
+from app.store import apim_sync, publisher  # noqa: E402
 from app.store.store import list_templates, load_template, slug_ok, store  # noqa: E402
 
 logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("agenthooks")
 STATIC = Path(__file__).resolve().parent / "static"
+_mcp_inner, _mcp_guarded = build_mcp()
+_last_reconcile: dict = {}
+
+
+async def _reconcile_loop() -> None:
+    while True:
+        try:
+            _last_reconcile.clear()
+            _last_reconcile.update(await apim_sync.reconcile(store), at=time.time())
+            if any(_last_reconcile[k] for k in ("foundry", "published", "apim", "errors")):
+                log.info("reconcile: %s", _last_reconcile)
+        except Exception as exc:  # keep reconciling
+            log.warning("reconcile failed: %s", exc)
+        await asyncio.sleep(max(30, settings.reconcile_seconds))
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     await store.load()
-    yield
+    task = asyncio.create_task(_reconcile_loop()) if settings.bootstrap_on_startup else None
+    async with mcp_server.session_manager.run():
+        yield
+    if task:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
 
-app = FastAPI(title="Agent Hooks control plane", lifespan=lifespan)
+app = FastAPI(title="Agent Controls demo: control plane", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
+app.mount("/mcp", _mcp_guarded, name="mcp")
 
-try:  # traces for every request (FastAPI server spans) when OTel is configured
+try:  # server spans for every request when OTel is configured
     from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 
     FastAPIInstrumentor.instrument_app(app, excluded_urls="healthz,static")
@@ -56,6 +82,13 @@ except Exception:  # pragma: no cover
 def admin(x_admin_key: str | None = Header(default=None)) -> None:
     if settings.admin_key and not (x_admin_key and hmac.compare_digest(x_admin_key, settings.admin_key)):
         raise HTTPException(401, "admin key required (x-admin-key)")
+
+
+def apim_only(x_apim_secret: str | None = Header(default=None)) -> None:
+    if not settings.apim_shared_secret:
+        raise HTTPException(503, "gateway channel is not configured")
+    if not x_apim_secret or not hmac.compare_digest(x_apim_secret, settings.apim_shared_secret):
+        raise HTTPException(401, "only API Management may call this endpoint")
 
 
 def _404(fn):
@@ -72,54 +105,21 @@ class PolicyBody(BaseModel):
     note: str = ""
 
 
-class TestBody(BaseModel):
-    manifest: dict
-    modules: dict[str, str]
-    point: str
-    target: object
-    tool_name: str | None = None
-    extra: dict = Field(default_factory=dict)
-
-
 class AgentBody(BaseModel):
     id: str
     name: str | None = None
     instructions: str | None = None
     tools: list[str] | None = None
-    run_mode: str | None = None
-    engine: str | None = None
-    on_error: str | None = None
     template: str | None = None
-
-
-class TenantBody(BaseModel):
-    id: str
-    name: str
-    description: str = ""
-    agent_controls_endpoint: str = ""
-
-
-class InvokeBody(BaseModel):
-    message: str = Field(min_length=1, max_length=8000)
-    session_id: str | None = None
-    mode: str | None = None
-
-
-class GatewayInvoke(BaseModel):
-    agent: str
-    message: str = Field(min_length=1, max_length=8000)
-    session_id: str | None = None
 
 
 class ApimInvoke(BaseModel):
     tenant: str
     agent: str
     message: str = Field(min_length=1, max_length=8000)
-
-
-class ApproveBody(BaseModel):
-    args: dict | None = None
-    approver: str = "demo-approver"
+    previous_response_id: str | None = None
+    key_tenant: str | None = Field(default=None, description="demo: send this other tenant's key (isolation test)")
+    key_override: str | None = Field(default=None, description="demo: send this literal key (invalid key test)")
 
 
 # ---------------------------------------------------------------- pages / meta
@@ -137,37 +137,34 @@ async def healthz():
 async def config():
     return {
         "model": settings.model_deployment,
-        "model_endpoint_configured": bool(settings.openai_endpoint),
-        "content_safety_configured": bool(settings.content_safety_endpoint),
-        "foundry_project_configured": bool(settings.foundry_project_endpoint),
+        "foundry_configured": foundry.enabled(),
         "agent_controls_configured": bool(settings.agent_controls_endpoint and settings.agent_controls_resource_id),
         "apim_gateway_url": settings.apim_gateway_url,
         "apim_tenants": sorted(settings.apim_tenant_keys.keys()),
+        "apim_sync": apim_sync.enabled(),
+        "deployed": settings.bootstrap_on_startup,
         "appinsights": bool(settings.appinsights_connection_string),
         "admin_key_required": bool(settings.admin_key),
         "points": [{"id": p, "target": TARGETS[p][0], "kind": TARGETS[p][1], "description": DESCRIPTIONS[p],
-                    "hosted_documented": p in HOSTED_DOCUMENTED} for p in POINTS],
+                    "enforced_at": ENFORCED_AT[p]} for p in POINTS],
+        "not_covered": NOT_COVERED,
         "tools": {k: v["description"] for k, v in TOOL_SCHEMAS.items()},
     }
 
 
 # ---------------------------------------------------------------- tenants / agents
+def _agent_summary(a: dict) -> dict:
+    return {k: v for k, v in a.items() if k != "versions"} | {"versions": [
+        {k: v for k, v in ver.items() if k not in ("manifest", "modules")} for ver in a["versions"]]}
+
+
 @app.get("/api/tenants", dependencies=[Depends(admin)])
 async def tenants():
-    return [{**{k: v for k, v in t.items() if k != "agents"},
-             "agents": [{k: v for k, v in a.items() if k != "versions"} | {"versions": [
-                 {k: v for k, v in ver.items() if k not in ("manifest", "modules")} for ver in a["versions"]]}
-                 for a in t["agents"]]} for t in store.tenants()]
-
-
-@app.post("/api/tenants", dependencies=[Depends(admin)])
-async def add_tenant(body: TenantBody):
-    if not slug_ok(body.id):
-        raise HTTPException(400, "tenant id must be a lowercase slug")
-    try:
-        return await store.add_tenant(body.model_dump())
-    except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
+    keys = settings.apim_tenant_keys
+    return [{**{k: v for k, v in t.items() if k != "agents"}, "has_key": t["id"] in keys,
+             "named_value": apim_sync.named_value(t["id"]), "routing": apim_sync.routing(t),
+             "apim_status": apim_sync.status(t["id"]),
+             "agents": [_agent_summary(a) for a in t["agents"]]} for t in store.tenants()]
 
 
 @app.get("/api/tenants/{tid}/agents/{aid}", dependencies=[Depends(admin)])
@@ -182,12 +179,8 @@ async def put_agent(tid: str, aid: str, body: AgentBody):
     data = {k: v for k, v in body.model_dump().items() if v is not None and k != "template"}
     if body.tools and set(body.tools) - set(TOOL_SCHEMAS):
         raise HTTPException(400, f"unknown tools: {set(body.tools) - set(TOOL_SCHEMAS)}")
-    if body.run_mode and body.run_mode not in ("host-loop", "foundry-agent"):
-        raise HTTPException(400, "run_mode must be host-loop or foundry-agent")
-    if body.engine and body.engine not in ("local", "hosted", "hybrid"):
-        raise HTTPException(400, "engine must be local, hosted or hybrid")
-    if body.on_error and body.on_error not in ("deny", "continue"):
-        raise HTTPException(400, "on_error must be deny or continue")
+    if body.template and body.template not in {t["name"] for t in list_templates()}:
+        raise HTTPException(400, "unknown template")
     _404(lambda: store.tenant(tid))
     exists = any(a["id"] == aid for a in store.tenant(tid)["agents"])
     if not exists and not body.instructions:
@@ -197,7 +190,7 @@ async def put_agent(tid: str, aid: str, body: AgentBody):
 
 @app.post("/api/tenants/{tid}/agents/{aid}/foundry-sync", dependencies=[Depends(admin)])
 async def foundry_sync(tid: str, aid: str):
-    t, a = _404(lambda: (store.tenant(tid), store.agent(tid, aid)))
+    a = _404(lambda: store.agent(tid, aid))
     try:
         info = await foundry.sync_agent(tid, a)
     except Exception as exc:
@@ -232,35 +225,6 @@ async def validate(body: PolicyBody):
     return {"valid": not problems, "problems": problems}
 
 
-@app.post("/api/policies/test", dependencies=[Depends(admin)])
-async def test_policy(body: TestBody):
-    """Evaluate one interception point against a sample target with the real annotators."""
-    if body.point not in TARGETS:
-        raise HTTPException(400, "unknown point")
-    problems = validate_manifest(body.manifest, body.modules)
-    if problems:
-        return {"valid": False, "problems": problems}
-    host = HookHost(tenant="policy-test", agent="draft", session="test", policy=None)
-    ctx = host._base(body.point)
-    ctx.update(body.extra)
-    if body.point in ("pre_tool_call", "post_tool_call"):
-        ctx.setdefault("tool_call", {"id": "call_test", "name": body.tool_name or "lookup_order", "args": {}})
-        ctx["tool_call"]["name"] = body.tool_name or ctx["tool_call"]["name"]
-        if body.point == "post_tool_call":
-            ctx.setdefault("tool_result", {"is_error": False, "duration_ms": 1})
-    path = TARGETS[body.point][0][len("$snap."):].split(".")
-    holder = ctx
-    for p in path[:-1]:
-        holder = holder.setdefault(p, {})
-    holder[path[-1]] = body.target
-    ctx["target"] = body.target
-    try:
-        ev = await LocalEngine().evaluate(body.manifest, body.modules, ctx)
-    except Exception as exc:
-        return {"valid": True, "error": str(exc), "decision": "deny", "reason": "engine_error"}
-    return {"valid": True, **ev.to_dict()}
-
-
 @app.post("/api/tenants/{tid}/agents/{aid}/versions", dependencies=[Depends(admin)])
 async def add_version(tid: str, aid: str, body: PolicyBody):
     _404(lambda: store.agent(tid, aid))
@@ -270,21 +234,7 @@ async def add_version(tid: str, aid: str, body: PolicyBody):
     return await store.add_version(tid, aid, body.manifest, body.modules, body.note)
 
 
-@app.post("/api/tenants/{tid}/agents/{aid}/versions/{ver}/activate", dependencies=[Depends(admin)])
-async def activate(tid: str, aid: str, ver: int):
-    _404(lambda: store.version(tid, aid, ver))
-    return await store.activate(tid, aid, ver)
-
-
-@app.get("/api/tenants/{tid}/agents/{aid}/versions/{ver}/arm-preview", dependencies=[Depends(admin)])
-async def arm_preview(tid: str, aid: str, ver: int):
-    t, a, v = _404(lambda: (store.tenant(tid), store.agent(tid, aid), store.version(tid, aid, ver)))
-    return publisher.preview_payloads(t, a, v)
-
-
-@app.post("/api/tenants/{tid}/agents/{aid}/versions/{ver}/publish", dependencies=[Depends(admin)])
-async def publish(tid: str, aid: str, ver: int):
-    t, a, v = _404(lambda: (store.tenant(tid), store.agent(tid, aid), store.version(tid, aid, ver)))
+async def _publish(t: dict, a: dict, v: dict) -> dict:
     try:
         v["hosted"] = await publisher.publish(t, a, v)
     except Exception as exc:
@@ -295,151 +245,147 @@ async def publish(tid: str, aid: str, ver: int):
     return v["hosted"]
 
 
+async def _push(t: dict) -> dict:
+    try:
+        return await apim_sync.push(t)
+    except Exception as exc:
+        return {"synced": False, "error": str(exc)[:400]}
+
+
+@app.post("/api/tenants/{tid}/agents/{aid}/versions/{ver}/activate", dependencies=[Depends(admin)])
+async def activate(tid: str, aid: str, ver: int):
+    """Activate = this version goes live: publish it (if needed) and point APIM at it."""
+    t, a, v = _404(lambda: (store.tenant(tid), store.agent(tid, aid), store.version(tid, aid, ver)))
+    if not (v.get("hosted") or {}).get("policy_name"):
+        await _publish(t, a, v)
+    await store.activate(tid, aid, ver)
+    return {"version": ver, "hosted": v["hosted"], "apim": await _push(t)}
+
+
+@app.get("/api/tenants/{tid}/agents/{aid}/versions/{ver}", dependencies=[Depends(admin)])
+async def get_version(tid: str, aid: str, ver: int):
+    return _404(lambda: store.version(tid, aid, ver))
+
+
+@app.get("/api/tenants/{tid}/agents/{aid}/versions/{ver}/arm-preview", dependencies=[Depends(admin)])
+async def arm_preview(tid: str, aid: str, ver: int):
+    t, a, v = _404(lambda: (store.tenant(tid), store.agent(tid, aid), store.version(tid, aid, ver)))
+    return publisher.preview_payloads(t, a, v)
+
+
+@app.post("/api/tenants/{tid}/agents/{aid}/versions/{ver}/publish", dependencies=[Depends(admin)])
+async def publish(tid: str, aid: str, ver: int):
+    """Publish to Agent Controls without going live (unless this is already the active version)."""
+    t, a, v = _404(lambda: (store.tenant(tid), store.agent(tid, aid), store.version(tid, aid, ver)))
+    hosted = await _publish(t, a, v)
+    apim = await _push(t) if a.get("active_version") == ver else {"synced": False, "reason": "not the active version"}
+    return {**hosted, "apim": apim}
+
+
 @app.get("/api/coverage", dependencies=[Depends(admin)])
 async def coverage():
     rows = []
     for t in store.tenants():
+        route = apim_sync.routing(t)
         for a in t["agents"]:
             pol = store.active_policy(t["id"], a["id"])
             m = (pol or {}).get("manifest", {})
             ips = m.get("intervention_points") or {}
             rows.append({
-                "tenant": t["id"], "agent": a["id"], "engine": a.get("engine"), "run_mode": a.get("run_mode"),
-                "on_error": a.get("on_error"), "version": (pol or {}).get("version"),
-                "hosted": bool(((pol or {}).get("hosted") or {}).get("policy_id")),
-                "foundry": bool(a.get("foundry")),
+                "tenant": t["id"], "agent": a["id"], "version": (pol or {}).get("version"),
+                "policy": ((pol or {}).get("hosted") or {}).get("policy_name"),
+                "live": a["id"] in route, "foundry": bool(a.get("foundry")),
                 "points": {p: ({"bound": True, "annotators": list((ips[p].get("annotations") or {}).keys())}
                                if p in ips else {"bound": False}) for p in POINTS},
             })
     return rows
 
 
-# ---------------------------------------------------------------- invocation
-async def _invoke(tid: str, aid: str, message: str, channel: str, session_id=None, mode=None) -> dict:
-    t, a = _404(lambda: (store.tenant(tid), store.agent(tid, aid)))
-    if mode and mode not in ("host-loop", "foundry-agent"):
-        raise HTTPException(400, "mode must be host-loop or foundry-agent")
-    return await run_agent(t, a, store.active_policy(tid, aid), message, channel=channel,
-                           session_id=session_id, mode=mode)
+@app.get("/api/apim/routing", dependencies=[Depends(admin)])
+async def apim_routing():
+    """Desired routing (from the store) vs what the gateway uses now (APIM named values)."""
+    out = []
+    for t in store.tenants():
+        try:
+            live = await apim_sync.current(t["id"])
+        except Exception:
+            live = None
+        out.append({"tenant": t["id"], "named_value": apim_sync.named_value(t["id"]),
+                    "desired": apim_sync.routing(t), "gateway": live})
+    return {"apim_sync": apim_sync.enabled(), "last_reconcile": _last_reconcile, "tenants": out}
 
 
-@app.post("/api/tenants/{tid}/agents/{aid}/invoke", dependencies=[Depends(admin)])
-async def invoke(tid: str, aid: str, body: InvokeBody):
-    return await _invoke(tid, aid, body.message, "app", body.session_id, body.mode)
+@app.post("/api/reconcile", dependencies=[Depends(admin)])
+async def reconcile_now():
+    if not settings.bootstrap_on_startup:
+        raise HTTPException(409, "reconcile runs in the deployed app only")
+    return await apim_sync.reconcile(store)
 
 
-def gateway_auth(x_apim_secret: str | None = Header(default=None),
-                 x_tenant_id: str | None = Header(default=None)) -> str:
-    if not settings.apim_shared_secret:
-        raise HTTPException(503, "gateway channel is not configured")
-    if not x_apim_secret or not hmac.compare_digest(x_apim_secret, settings.apim_shared_secret):
-        raise HTTPException(401, "requests must come through API Management")
-    if not x_tenant_id:
-        raise HTTPException(400, "x-tenant-id missing (set by the APIM product policy)")
-    return x_tenant_id
-
-
-@app.get("/api/gateway/agents")
-async def gateway_agents(tid: str = Depends(gateway_auth)):
-    t = _404(lambda: store.tenant(tid))
-    return [{"id": a["id"], "name": a["name"], "tools": a["tools"]} for a in t["agents"]]
-
-
-@app.post("/api/gateway/invoke")
-async def gateway_invoke(body: GatewayInvoke, tid: str = Depends(gateway_auth)):
-    res = await _invoke(tid, body.agent, body.message, "apim", body.session_id)
-    return res
+# ---------------------------------------------------------------- data plane (through APIM)
+async def _feed(tenant: str | None, agent: str | None, since: float | None, limit: int) -> list[dict]:
+    if settings.bootstrap_on_startup or not settings.deployed_app_url:
+        return gateway_feed.query(tenant, agent, since, limit)
+    params = {k: v for k, v in {"tenant": tenant, "agent": agent, "since": since, "limit": limit}.items() if v}
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            r = await client.get(f"{settings.deployed_app_url.rstrip('/')}/api/gateway/decisions", params=params,
+                                 headers={"x-admin-key": settings.admin_key})
+        return r.json() if r.status_code == 200 else []
+    except Exception:
+        return []
 
 
 @app.post("/api/apim/invoke", dependencies=[Depends(admin)])
 async def apim_invoke(body: ApimInvoke):
-    """Demo helper: the UI calls the agent *through* the APIM gateway with the tenant's key."""
-    key = settings.apim_tenant_keys.get(body.tenant)
-    if not settings.apim_gateway_url or not key:
+    """Playground: call the agent *through* the APIM gateway with the tenant's subscription key."""
+    key = (body.key_override if body.key_override is not None
+           else settings.apim_tenant_keys.get(body.key_tenant or body.tenant))
+    if not settings.apim_gateway_url or key is None:
         raise HTTPException(400, "APIM gateway or tenant subscription key is not configured")
     headers = {"Ocp-Apim-Subscription-Key": key}
     inject(headers)
-    async with httpx.AsyncClient(timeout=120) as client:
+    started = time.time()
+    payload = {"agent": body.agent, "message": body.message}
+    if body.previous_response_id:
+        payload["previous_response_id"] = body.previous_response_id
+    async with httpx.AsyncClient(timeout=150) as client:
         r = await client.post(f"{settings.apim_gateway_url.rstrip('/')}/agents/invoke", headers=headers,
-                              json={"agent": body.agent, "message": body.message})
+                              json=payload)
+    elapsed = round((time.time() - started) * 1000)
     try:
         data = r.json()
     except ValueError:
         data = {"raw": r.text[:1000]}
-    return JSONResponse({"gateway_status": r.status_code, "response": data}, status_code=200)
+    await asyncio.sleep(1.5)  # tool decisions arrive via APIM's one-way feed
+    tools = [d for d in await _feed(body.tenant, body.agent, started - 1, 100)
+             if d.get("point") in ("pre_tool_call", "post_tool_call")]
+    return JSONResponse({"gateway_status": r.status_code, "elapsed_ms": elapsed, "response": data,
+                         "tool_decisions": list(reversed(tools))})
 
 
-# ---------------------------------------------------------------- approvals
-@app.get("/api/approvals", dependencies=[Depends(admin)])
-async def approvals(tenant: str | None = None):
-    return [a.public() for a in sorted(recorder.approvals.values(), key=lambda x: -x.created)
-            if not tenant or a.tenant == tenant]
+@app.post("/api/gateway/decisions", dependencies=[Depends(apim_only)])
+async def gateway_decisions_in(request: Request):
+    try:
+        body = await request.json()
+    except ValueError as exc:
+        raise HTTPException(400, "JSON array expected") from exc
+    return {"accepted": gateway_feed.add(body if isinstance(body, list) else [body])}
 
 
-@app.post("/api/approvals/{apid}/approve", dependencies=[Depends(admin)])
-async def approve(apid: str, body: ApproveBody):
-    ap = recorder.approvals.get(apid)
-    if not ap:
-        raise HTTPException(404, "approval not found")
-    if ap.status != "pending":
-        raise HTTPException(409, f"approval is {ap.status}")
-    ttl = int((ap.approval or {}).get("ttl_seconds", 3600))
-    if time.time() - ap.created > ttl:
-        ap.status = "expired"
-        raise HTTPException(409, "approval expired")
-    ctx = ap.ctx
-    if body.args is not None:  # caller tries to execute with (possibly) different arguments
-        mutated = {**ctx, "target": body.args, "tool_call": {**ctx["tool_call"], "args": body.args}}
-        if context_identity(mutated) != ap.context_identity:
-            ap.status = "refused"
-            raise HTTPException(409, "arguments differ from the reviewed context; approval is bound to "
-                                     f"{ap.context_identity}")
-    if ap.point != "pre_tool_call" or not ap.tool:
-        ap.status = "approved"
-        return ap.public()
-    args = ctx["tool_call"]["args"]
-    value, is_error, dur = run_tool(ap.tool, args)
-    t, a = store.tenant(ap.tenant), store.agent(ap.tenant, ap.agent)
-    host = HookHost(tenant=ap.tenant, agent=ap.agent, session=ap.session, policy=store.active_policy(t["id"], a["id"]),
-                    engine_mode=a.get("engine", "local"), on_error=a.get("on_error", "deny"),
-                    model_id=settings.model_deployment, channel="approval", sequence=ctx.get("sequence", 0))
-    o = await host.emit("post_tool_call", value, tool_call=dict(ctx["tool_call"]),
-                        tool_result={"is_error": is_error, "duration_ms": dur})
-    ap.status = "executed"
-    ap.result = {"approver": body.approver, "post_tool_call": o.decision,
-                 "value": o.target if not o.denied else "withheld by policy"}
-    return ap.public()
-
-
-@app.post("/api/approvals/{apid}/reject", dependencies=[Depends(admin)])
-async def reject(apid: str):
-    ap = recorder.approvals.get(apid)
-    if not ap:
-        raise HTTPException(404, "approval not found")
-    if ap.status != "pending":
-        raise HTTPException(409, f"approval is {ap.status}")
-    ap.status = "rejected"
-    return ap.public()
-
-
-# ---------------------------------------------------------------- monitoring
-@app.get("/api/records", dependencies=[Depends(admin)])
-async def records(tenant: str | None = None, agent: str | None = None, session: str | None = None,
-                  point: str | None = None, decision: str | None = None, limit: int = 200):
-    return recorder.query(tenant, agent, session, point, decision, min(limit, 1000))
-
-
-@app.get("/api/runs", dependencies=[Depends(admin)])
-async def runs(tenant: str | None = None, limit: int = 100):
-    items = [r for r in reversed(recorder.runs) if not tenant or r["tenant"] == tenant]
-    return items[:limit]
+@app.get("/api/gateway/decisions", dependencies=[Depends(admin)])
+async def gateway_decisions(tenant: str | None = None, agent: str | None = None, since: float | None = None,
+                            limit: int = 200):
+    return await _feed(tenant, agent, since, min(limit, 1000))
 
 
 @app.get("/api/stats", dependencies=[Depends(admin)])
 async def stats(tenant: str | None = None):
-    return recorder.stats(tenant)
+    return gateway_feed.stats(await _feed(tenant, None, None, 1000))
 
 
-@app.exception_handler(EngineError)
-async def engine_error(_: Request, exc: EngineError):
-    return JSONResponse({"detail": str(exc)}, status_code=500)
+@app.exception_handler(KeyError)
+async def key_error(_: Request, exc: KeyError):
+    return JSONResponse({"detail": str(exc)}, status_code=404)
+
+

@@ -3,127 +3,113 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Agent Hooks control plane</title>
+  <title>Agent Controls demo</title>
   <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
 <header>
-  <div class="brand"><span class="logo">⛨</span> Agent Hooks control plane
-    <small>Foundry Agent Controls · APIM · multi-tenant</small></div>
+  <div class="brand"><span class="logo">⛨</span> Agent Controls demo
+    <small>Policies authored here · evaluated by Foundry Agent Controls · enforced by APIM</small></div>
   <nav id="tabs">
     <button data-tab="overview" class="active">Overview</button>
     <button data-tab="policies">Policies</button>
     <button data-tab="playground">Playground</button>
-    <button data-tab="approvals">Approvals <span id="apBadge" class="badge hidden"></span></button>
     <button data-tab="monitor">Monitoring</button>
     <button data-tab="tenants">Tenants</button>
   </nav>
-  <div class="key"><input id="adminKey" type="password" placeholder="admin key" autocomplete="off"></div>
+  <div class="key" title="The admin key protects this control plane UI. Run scripts/write-env.ps1 to put it in .env, or read it from the container app secret admin-key.">
+    <input id="adminKey" type="password" placeholder="admin key" autocomplete="off"></div>
 </header>
+<div id="localBanner" class="banner hidden"></div>
 
 <main>
   <!-- OVERVIEW -->
   <section id="overview" class="tab active">
     <div class="grid cards" id="statusCards"></div>
     <details class="panel help" open>
-      <summary>How this demo works: tenants, agents, policies, engine and run mode</summary>
+      <summary>How this demo works</summary>
       <div class="help-grid">
+        <div><h3>1. Control plane: this app</h3>
+          <p>You <b>author</b> a policy for each agent (an Agent Control Specification manifest plus Rego rules),
+          <b>validate</b> it, <b>save</b> it as a version and <b>activate</b> it. Activating <b>publishes</b> the version to
+          Foundry Agent Controls (ARM <span class="mono">raiPolicies</span> / <span class="mono">raiRegos</span> on the
+          Content Safety account) and points APIM at it. No redeploy is needed.</p></div>
+        <div><h3>2. Policy evaluation: Foundry Agent Controls</h3>
+          <p>A managed service evaluates the published policy. APIM sends each piece of content to
+          <span class="mono">content:unifiedModerate</span> with the policy ID; the service runs the safety classifiers and the
+          Rego rules and returns <b>allow</b>, <b>deny</b> or <b>transform</b> (with rewritten content). This app never evaluates policies.</p></div>
+        <div><h3>3. Data plane: APIM, the agent host</h3>
+          <p>Every agent call goes through API Management. APIM checks the user message (<b>input</b>) and the final answer
+          (<b>output</b>). The agents' tools live on an MCP server that is <b>only reachable through APIM</b>, so APIM also checks
+          every tool call (<b>pre_tool_call</b>) and tool result (<b>post_tool_call</b>).</p></div>
         <div><h3>Tenant</h3>
-          <p>One customer organisation on a shared agent platform (here the fictitious <b>Contoso Retail</b>
-          and <b>Fabrikam Finance</b>). A tenant owns its agents and their policies, and gets its own
-          <b>APIM product and subscription key</b>. The gateway, not the caller, sets the tenant, so one
-          tenant can never call or see another tenant's agents.</p></div>
+          <p>One customer organisation (fictitious <b>Contoso Retail</b> and <b>Fabrikam Finance</b>). A tenant is an
+          <b>APIM product with its own subscription key</b> plus the agents it owns. APIM decides the tenant from the key,
+          ignores any tenant header the caller sends, and returns 404 for another tenant's agents.</p></div>
         <div><h3>Agent</h3>
-          <p>An AI assistant with instructions, a model and a set of tools (for example
-          <span class="mono">refund_order</span>). Each agent has <b>its own policy</b>, so the same platform
-          can apply different rules to a support bot and a treasury bot.</p></div>
-        <div><h3>Policy and version</h3>
-          <p>The rules applied at the 8 interception points: a manifest (<span class="mono">policy.json</span>,
-          which points are on and what they inspect) plus Rego rules (allow, deny, transform, approval).
-          Every save creates a version; one version is <b>active</b>. <b>Publish</b> pushes a version to
-          Azure Agent Controls.</p></div>
-        <div><h3>Engine: who checks the rules</h3>
-          <p><b>local</b>: this app evaluates the Rego itself, calling real Azure safety services.<br>
-          <b>hosted</b>: Azure Agent Controls evaluates <i>input, output, pre_tool_call and post_tool_call</i>
-          (requires a published active version); the other 4 points are checked locally.<br>
-          <b>hybrid</b>: both check those 4 points and the stricter verdict wins (deny &gt; transform &gt; allow).</p></div>
-        <div><h3>Run mode: who drives the conversation</h3>
-          <p><b>host-loop</b>: this app calls the model step by step.<br>
-          <b>foundry-agent</b>: the agent runs in Microsoft Foundry (requires <b>Sync to Foundry agent</b>).<br>
-          In both modes tools execute in this app, so all 8 hooks still fire.</p></div>
-        <div><h3>How engine and run mode relate</h3>
-          <p>They are <b>independent</b>: any engine works with any run mode. Run mode decides <i>where the
-          agent runs</i>; engine decides <i>where the policy is evaluated</i>. In the Playground,
-          <b>agent default</b> uses the run mode saved on the agent; the other choices override it for one run.</p></div>
+          <p>A real Foundry prompt agent (instructions, model, MCP tool). Each agent has <b>its own policy</b>, so a support
+          agent and a treasury agent get different rules on the same platform.</p></div>
+        <div><h3>What is not covered</h3>
+          <p>Agent Controls also defines <span class="mono">agent_startup</span>, <span class="mono">pre_model_call</span>,
+          <span class="mono">post_model_call</span> and <span class="mono">agent_shutdown</span>. A gateway cannot see these:
+          model calls and session events happen inside Foundry, and hosted Unified Moderate documents only the four sources
+          above. Streaming responses are not covered either; this demo is non-streaming.</p></div>
       </div>
     </details>
     <div class="panel">
-      <h2>Interception-point coverage <small>active policy version per agent · ✓ bound · ◎ annotators · – not bound</small></h2>
-      <div class="scroll"><table id="coverage"></table></div>
+      <h2>Where each point is enforced</h2>
+      <div id="pointsInfo" class="points"></div>
     </div>
     <div class="panel">
-      <h2>Interception points</h2>
-      <div id="pointsInfo" class="points"></div>
+      <h2>Live policy per agent <small>✓ the active version checks this point · – not bound</small></h2>
+      <div class="scroll"><table id="coverage"></table></div>
     </div>
   </section>
 
   <!-- POLICIES -->
   <section id="policies" class="tab">
+    <details class="panel help">
+      <summary>Policy lifecycle: author → validate → save version → activate (publish + APIM)</summary>
+      <ol class="steps">
+        <li><b>Author</b> in the editor: <span class="mono">policy.json</span> is the manifest (which points are bound, what
+          they inspect, which classifiers annotate the content, the tool catalog); the <span class="mono">.rego</span> files hold
+          the rules. Start from a template if you like.</li>
+        <li><b>Validate</b> checks the structure (spec version, only the 4 points the gateway enforces, correct targets, policy
+          and package names). Agent Controls compiles the Rego itself when you publish.</li>
+        <li><b>Save as new version</b> stores an immutable draft. Nothing changes at the gateway yet.</li>
+        <li><b>Activate</b> makes a version live: the app publishes it to Agent Controls (content-addressed
+          <span class="mono">raiPolicies</span>/<span class="mono">raiRegos</span> names) and writes the agent's policy ID into the APIM
+          named value <span class="mono">agent-policies-&lt;tenant&gt;</span>. The next call through APIM uses it.</li>
+        <li><b>Publish</b> alone uploads a draft to Agent Controls without making it live (useful to check the ARM side compiles it).</li>
+      </ol>
+    </details>
     <div class="row">
-      <label>Agent <select id="polAgent"></select></label>
-      <label>Template <select id="polTemplate"></select></label>
+      <label title="Policies are per agent. The tenant prefix shows which APIM product the agent belongs to.">Agent <select id="polAgent"></select></label>
+      <label title="Starting points shipped with the demo. Loading one only fills the editor.">Template <select id="polTemplate"></select></label>
       <button id="loadTemplate" class="ghost">Load template into editor</button>
       <span class="spacer"></span>
-      <button id="validateBtn">Validate</button>
+      <button id="validateBtn" title="Structural validation of the manifest and Rego modules">Validate</button>
       <input id="versionNote" placeholder="version note" class="note">
-      <button id="saveVersion" class="primary">Save as new version</button>
+      <button id="saveVersion" class="primary" title="Save the editor content as a new draft version">Save as new version</button>
     </div>
     <div class="split">
       <div class="panel">
-        <h2>Agent settings</h2>
-        <div class="form" id="agentForm">
-          <label>Engine
-            <select name="engine"><option value="local">local (in-process Rego)</option>
-              <option value="hosted">hosted (API + local lifecycle/model hooks)</option>
-              <option value="hybrid">hybrid (both, most restrictive)</option></select>
-            <span class="hint">Who checks the rules. local = this app; hosted = Azure Agent Controls for input/output/tool points
-              (publish the active version first); hybrid = both, stricter verdict wins.</span></label>
-          <label>Run mode
-            <select name="run_mode"><option value="host-loop">host-loop (app owns loop)</option>
-              <option value="foundry-agent">foundry-agent (Responses API)</option></select>
-            <span class="hint">Who drives the conversation. host-loop = this app calls the model; foundry-agent = the agent
-              runs in Foundry (sync it first). Tools always run here, so all hooks fire. Independent of the engine.</span></label>
-          <label>On engine error
-            <select name="on_error"><option value="deny">deny (fail closed)</option>
-              <option value="continue">continue (fail open, flagged)</option></select>
-            <span class="hint">What happens if a check itself fails (for example a service timeout). Keep deny.</span></label>
-          <label>Tools <div id="toolChecks" class="checks"></div></label>
-          <label class="wide">Instructions <textarea name="instructions" rows="4"></textarea></label>
-          <div class="row"><button id="saveAgent">Save settings</button>
-            <button id="foundrySync" class="ghost">Sync to Foundry agent</button>
-            <span id="foundryInfo" class="muted"></span></div>
-        </div>
-        <h2>Versions</h2>
+        <h2>Versions <small>the active version is what APIM enforces</small></h2>
         <table id="versions"></table>
+        <h2 class="gap">Agent</h2>
+        <div class="form" id="agentForm">
+          <label>Tools <span class="hint">MCP tools this agent may call (served through APIM).</span>
+            <div id="toolChecks" class="checks"></div></label>
+          <label class="wide">Instructions <textarea name="instructions" rows="4"></textarea></label>
+          <div class="row"><button id="saveAgent" title="Save and update the Foundry prompt agent">Save agent</button>
+            <span id="foundryInfo" class="muted small"></span></div>
+        </div>
       </div>
       <div class="panel">
-        <h2>Policy editor <small>ACS manifest + Rego (same artifacts are published to Foundry)</small></h2>
+        <h2>Policy editor <small>Agent Control Specification manifest + Rego, exactly what is published</small></h2>
         <div class="editor-tabs" id="editorTabs"></div>
         <textarea id="editor" spellcheck="false"></textarea>
         <div id="validation" class="validation"></div>
-      </div>
-    </div>
-    <div class="panel">
-      <h2>Test an interception point <small>real annotators (Content Safety, Prompt Shields, Language PII) against the editor's draft</small></h2>
-      <div class="row">
-        <label>Point <select id="testPoint"></select></label>
-        <label>Tool <select id="testTool"></select></label>
-        <button id="samplePayload" class="ghost">Sample target</button>
-        <button id="runTest" class="primary">Evaluate</button>
-      </div>
-      <div class="split">
-        <textarea id="testTarget" rows="9" spellcheck="false"></textarea>
-        <pre id="testResult" class="result"></pre>
       </div>
     </div>
   </section>
@@ -131,99 +117,80 @@
   <!-- PLAYGROUND -->
   <section id="playground" class="tab">
     <div class="panel">
+      <p class="muted small help-line">Calls go <b>through APIM</b> with the tenant's subscription key, exactly like an external
+        client: <span class="mono">POST {gateway}/agents/invoke</span>. The timeline shows what the gateway decided at each point.</p>
       <div class="row">
-        <label>Agent <select id="runAgent"></select></label>
-        <label title="App (direct) = call this app's API. Through APIM = call via the tenant's APIM product and key, which sets the tenant and can block prompt attacks at the edge.">Channel <select id="runChannel"><option value="app">App (direct)</option>
-          <option value="apim">Through APIM gateway</option></select></label>
-        <label title="agent default = use the run mode saved on the agent (Policies → Agent settings). host-loop / foundry-agent override it for this run only.">Run mode <select id="runMode"><option value="">agent default</option>
-          <option value="host-loop">host-loop</option><option value="foundry-agent">foundry-agent</option></select></label>
+        <label title="Tenant / agent to call. The tenant decides which subscription key is used.">Agent <select id="runAgent"></select></label>
+        <label title="Which subscription key to send. 'Another tenant's key' shows that a tenant cannot reach another tenant's agents (404). 'Invalid key' shows APIM rejecting the caller (401).">Key
+          <select id="runKey"><option value="own">tenant's own key</option>
+            <option value="other">another tenant's key (isolation test)</option>
+            <option value="invalid">invalid key</option></select></label>
+        <label class="inline" title="Continue the conversation with the previous response (previous_response_id)."><input type="checkbox" id="runContinue"> continue conversation</label>
       </div>
       <div class="presets" id="presets"></div>
       <div class="row">
         <textarea id="runMessage" rows="3" placeholder="Ask the agent…"></textarea>
-        <button id="runBtn" class="primary big">Run</button>
+        <button id="runBtn" class="primary big">Send via APIM</button>
       </div>
     </div>
     <div class="split">
       <div class="panel">
         <h2>Answer <span id="runStatus" class="pill"></span></h2>
-        <div id="runOutput" class="answer muted">No run yet.</div>
+        <div id="runOutput" class="answer muted">No call yet.</div>
         <div id="runMeta" class="muted small"></div>
+        <h2 class="gap">Tool calls made by the agent</h2>
+        <div id="toolCalls" class="muted small">None.</div>
       </div>
       <div class="panel">
-        <h2>Interception timeline</h2>
+        <h2>Gateway decisions <small>input → pre/post_tool_call (per MCP call) → output</small></h2>
         <ol id="timeline" class="timeline"></ol>
       </div>
     </div>
   </section>
 
-  <!-- APPROVALS -->
-  <section id="approvals" class="tab">
-    <div class="panel">
-      <h2>Pending and past approvals <small>approvals are bound to the sha256 identity of the reviewed context</small></h2>
-      <table id="approvalTable"></table>
-    </div>
-  </section>
-
   <!-- MONITORING -->
   <section id="monitor" class="tab">
+    <p class="muted small help-line">Every decision APIM takes is sent here (recent, in memory) and to Application Insights as a
+      trace with source <span class="mono">agent-controls</span>, correlated with the request. Durable queries: <span class="mono">docs/monitoring.kql</span>.</p>
     <div class="row">
       <label>Tenant <select id="monTenant"><option value="">all tenants</option></select></label>
       <label>Point <select id="monPoint"><option value="">all points</option></select></label>
       <label>Decision <select id="monDecision"><option value="">any</option><option>allow</option>
-        <option>deny</option><option>transform</option></select></label>
+        <option>deny</option><option>transform</option><option>error</option></select></label>
       <button id="monRefresh">Refresh</button>
       <label class="inline"><input type="checkbox" id="monAuto"> auto-refresh</label>
     </div>
     <div class="grid cards" id="statCards"></div>
-    <div class="split">
-      <div class="panel"><h2>Decisions by point</h2><div id="byPoint"></div></div>
-      <div class="panel"><h2>Decisions by tenant / agent</h2><div id="byAgent"></div>
-        <h2>Top reasons</h2><div id="reasons"></div></div>
-    </div>
-    <div class="panel"><h2>Runs</h2><div class="scroll"><table id="runsTable"></table></div></div>
-    <div class="panel"><h2>Interception records <small>payload-free: identities, decisions, signals</small></h2>
-      <div class="scroll"><table id="recordsTable"></table></div></div>
+    <div class="panel"><h2>Decisions by point</h2><div id="byPoint"></div></div>
+    <div class="panel"><h2>Gateway decisions</h2>
+      <div class="scroll"><table id="decisionsTable"></table></div></div>
   </section>
 
   <!-- TENANTS -->
   <section id="tenants" class="tab">
     <div class="panel help">
       <h2>What is a tenant?</h2>
-      <p>A tenant is one customer organisation sharing this agent platform. It groups that customer's
-      agents and their policies, and maps to its own <b>APIM product and subscription key</b>: APIM sets
-      <span class="mono">x-tenant-id</span> from the key, so callers cannot claim another tenant, and an
-      agent of another tenant returns 404. Optionally a tenant can use a dedicated Agent Controls account
-      for hosted evaluation.</p>
-      <p class="muted small">Adding a tenant here creates application state only. To call it through APIM, add a
-      product, subscription and key mapping in the infrastructure (see docs/architecture.md).</p>
-    </div>
-    <div class="split">
-      <div class="panel">
-        <h2>Add tenant</h2>
-        <div class="form" id="tenantForm">
-          <label>Id (slug) <input name="id" placeholder="northwind-health"></label>
-          <label>Name <input name="name" placeholder="Northwind Health"></label>
-          <label class="wide">Description <input name="description"></label>
-          <label class="wide">Agent Controls endpoint (optional, per-tenant isolation)
-            <input name="agent_controls_endpoint" placeholder="https://<account>.cognitiveservices.azure.com"></label>
-          <button id="addTenant" class="primary">Add tenant</button>
-        </div>
-      </div>
-      <div class="panel">
-        <h2>Add agent</h2>
-        <div class="form" id="newAgentForm">
-          <label>Tenant <select name="tenant" id="newAgentTenant"></select></label>
-          <label>Id (slug) <input name="id" placeholder="claims-agent"></label>
-          <label>Name <input name="name"></label>
-          <label>Policy template <select name="template" id="newAgentTemplate"></select></label>
-          <label>Tools <div id="newAgentTools" class="checks"></div></label>
-          <label class="wide">Instructions <textarea name="instructions" rows="3"></textarea></label>
-          <button id="addAgent" class="primary">Create agent</button>
-        </div>
-      </div>
+      <p>A tenant is <b>an APIM product + its subscription key + the agents it owns</b>. The key identifies the tenant: APIM
+        removes any <span class="mono">x-tenant-id</span> header the caller sends, looks up the agent only in that tenant's routing
+        (named value <span class="mono">agent-policies-&lt;tenant&gt;</span>) and returns 404 for anything else. Each agent's Foundry
+        project connection (<span class="mono">apim-&lt;tenant&gt;-&lt;agent&gt;</span>, created by this app) holds the tenant's key and
+        points at <span class="mono">/mcp/&lt;agent&gt;</span>, so the agent's MCP tool calls are scoped to the tenant too.</p>
+      <p class="muted small">Tenants (APIM products and keys) are created by the infrastructure (<span class="mono">infra/modules/apim.bicep</span>).
+        Agents can be added here.</p>
     </div>
     <div class="panel"><h2>Tenants</h2><div id="tenantList"></div></div>
+    <div class="panel">
+      <h2>Add agent <small>creates the Foundry prompt agent and a first policy version from a template</small></h2>
+      <div class="form" id="newAgentForm">
+        <label>Tenant <select name="tenant" id="newAgentTenant"></select></label>
+        <label>Id (slug) <input name="id" placeholder="claims-agent"></label>
+        <label>Name <input name="name"></label>
+        <label>Policy template <select name="template" id="newAgentTemplate"></select></label>
+        <label>Tools <div id="newAgentTools" class="checks"></div></label>
+        <label class="wide">Instructions <textarea name="instructions" rows="3"></textarea></label>
+        <button id="addAgent" class="primary">Create agent</button>
+      </div>
+    </div>
   </section>
 </main>
 <div id="toast"></div>

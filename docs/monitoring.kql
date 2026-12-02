@@ -1,51 +1,55 @@
-// Application Insights resource context (classic table names).
-// In a Log Analytics workspace, use AppDependencies/AppRequests/AppMetrics and
-// their PascalCase columns (TimeGenerated, Name, Properties, OperationId, ...).
+// Agent Controls demo: Application Insights queries (logs from APIM, the data plane).
+// APIM writes one trace per gateway decision with source "agent-controls"; the message is JSON:
+// {point, decision, reason, message, tenant, agent, policy, version, latency_ms, tool, request_id, api, transformed}
+// operation_Id correlates the decision with the APIM request, the app and the Foundry run.
 
-// Hook decisions and p95 latency by tenant / agent / point.
-dependencies
-| where timestamp > ago(24h) and name startswith "agent_hooks."
-| extend tenant = tostring(customDimensions["agent_hooks.tenant"]),
-         agent = tostring(customDimensions["gen_ai.agent.name"]),
-         point = tostring(customDimensions["agent_hooks.point"]),
-         verdict = tostring(customDimensions["agent_hooks.decision"]),
-         latency_ms = todouble(customDimensions["agent_hooks.latency_ms"])
-| summarize events=count(), p95_ms=percentile(latency_ms, 95)
-    by tenant, agent, point, verdict
-| order by tenant asc, agent asc, point asc
-
-// Policy denials, including safety vs deterministic business reasons.
-dependencies
-| where timestamp > ago(24h) and name startswith "agent_hooks."
-| where tostring(customDimensions["agent_hooks.decision"]) == "deny"
-| summarize denials=count()
-    by tenant=tostring(customDimensions["agent_hooks.tenant"]),
-       reason=tostring(customDimensions["agent_hooks.reason"]),
-       version=tostring(customDimensions["agent_hooks.policy_version"])
-| order by denials desc
-
-// Fail-closed engine errors (these are NOT successful business-policy denials).
-dependencies
-| where timestamp > ago(24h) and name startswith "agent_hooks."
-| where tostring(customDimensions["agent_hooks.reason"]) == "engine_error"
-| project timestamp, operation_Id, name, customDimensions
-
-// Trace drill-down: replace the example with the trace_id shown in the UI.
-union requests, dependencies
+// 1. Gateway decisions, newest first
+let decisions = traces
+| where message startswith "{" and message has "\"latency_ms\""
+| extend d = parse_json(message)
+| extend point = tostring(d.point), decision = tostring(d.decision), reason = tostring(d.reason),
+         tenant = tostring(d.tenant), agent = tostring(d.agent), policy = tostring(d.policy),
+         version = toint(d.version), tool = tostring(d.tool), latency_ms = todouble(d.latency_ms),
+         api = tostring(d.api), request_id = tostring(d.request_id);
+decisions
 | where timestamp > ago(24h)
-| where operation_Id == "<trace-id>"
-| project timestamp, operation_Id, operation_ParentId, id, name, duration, success,
-          customDimensions
-| order by timestamp asc
+| project timestamp, tenant, agent, point, decision, reason, tool, policy, version, latency_ms, operation_Id
+| order by timestamp desc
 
-// Exported metrics; discovery also reveals exporter-normalized metric names.
-customMetrics
-| where timestamp > ago(24h) and name startswith "agent_hooks"
-| summarize samples=count(), total=sum(valueSum) by name
+// 2. Decisions per point and verdict (paste the `let decisions` block above each query)
+// decisions | where timestamp > ago(24h)
+// | summarize count() by point, decision | order by point asc, decision asc
 
-// APIM and backend requests sharing a W3C operation.
-requests
-| where timestamp > ago(24h)
-| summarize requests=count(), roles=make_set(cloud_RoleName),
-            endpoints=make_set(name) by operation_Id
-| where array_length(roles) > 1
+// 3. Deny rate per tenant and agent, hourly
+// decisions | where timestamp > ago(7d)
+// | summarize total = count(), denied = countif(decision == "deny") by bin(timestamp, 1h), tenant, agent
+// | extend deny_rate = round(100.0 * denied / total, 1) | order by timestamp desc
+
+// 4. Top deny / transform reasons
+// decisions | where timestamp > ago(7d) and decision in ("deny", "transform")
+// | summarize count() by tenant, agent, point, decision, reason | top 20 by count_
+
+// 5. Agent Controls latency per point (p50 / p95)
+// decisions | where timestamp > ago(24h)
+// | summarize p50 = percentile(latency_ms, 50), p95 = percentile(latency_ms, 95), n = count() by point
+
+// 6. Fail-closed events: Agent Controls unavailable or inconsistent verdict
+// decisions | where timestamp > ago(7d) and decision == "error"
+// | project timestamp, tenant, agent, point, reason, policy, operation_Id
+
+// 7. Which policy version is enforced per agent (proves a publish took effect without a redeploy)
+// decisions | where timestamp > ago(7d)
+// | summarize first_seen = min(timestamp), last_seen = max(timestamp), calls = count() by tenant, agent, policy, version
+// | order by tenant asc, agent asc, first_seen asc
+
+// 8. One agent run end to end: input, each tool call, output (all APIM requests of the run)
+// let op = "<operation_Id from query 1>";
+// union requests, dependencies, traces
+// | where operation_Id == op
+// | project timestamp, itemType, name, resultCode, duration, message, cloud_RoleName
+// | order by timestamp asc
+
+// 9. APIM requests per tenant product and status
+// requests | where timestamp > ago(24h) and cloud_RoleName startswith "apim-"
+// | extend product = tostring(customDimensions["Product Name"])
+// | summarize count() by product, name, resultCode

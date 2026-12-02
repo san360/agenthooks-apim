@@ -6,7 +6,6 @@ param modelVersion string
 param modelCapacity int
 
 // Foundry resource (AI Services) + project + cheapest model deployment.
-// Also serves the classifier annotators: Content Safety text:analyze, Prompt Shields, Language PII.
 resource foundry 'Microsoft.CognitiveServices/accounts@2025-06-01' = {
   name: 'aif-${token}'
   location: location
@@ -65,6 +64,8 @@ output aiServicesName string = foundry.name
 output aiServicesEndpoint string = 'https://${foundry.properties.customSubDomainName}.cognitiveservices.azure.com/'
 output openAiEndpoint string = 'https://${foundry.properties.customSubDomainName}.openai.azure.com/'
 output projectEndpoint string = 'https://${foundry.properties.customSubDomainName}.services.ai.azure.com/api/projects/${project.name}'
+output projectName string = project.name
+output projectId string = project.id
 output modelDeployment string = deployment.name
 output contentSafetyName string = contentSafety.name
 output contentSafetyId string = contentSafety.id

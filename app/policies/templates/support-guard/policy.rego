@@ -4,22 +4,9 @@ import rego.v1
 
 default verdict := {"decision": "allow"}
 
-catalog := {"lookup_order", "refund_order", "send_email", "fetch_document"}
-
 harm := ["Hate", "SelfHarm", "Sexual", "Violence"]
 
-# --- agent_startup: every tool the agent was configured with must be in the catalog
-verdict := {
-	"decision": "deny",
-	"reason": "unapproved_tool_in_agent",
-	"message": sprintf("Tools outside the approved catalog: %v", [extra]),
-} if {
-	input.intervention_point == "agent_startup"
-	extra := {t | some t in input.policy_target.value.tools_registered; not t in catalog}
-	count(extra) > 0
-}
-
-# --- input: content safety + prompt shields
+# --- input: content safety + prompt shields on the user message
 input_safe if {
 	every c in harm {
 		input.annotations.safety[c].numericSeverity < 4
@@ -36,58 +23,27 @@ verdict := {
 	not input_safe
 }
 
-# --- pre_model_call: keep the context window bounded
-verdict := {
-	"decision": "deny",
-	"reason": "context_budget_exceeded",
-	"message": "Conversation exceeded 30 messages.",
-} if {
-	input.intervention_point == "pre_model_call"
-	count(input.policy_target.value) > 30
-}
-
-# --- post_model_call: the model may only request catalog tools
-verdict := {
-	"decision": "deny",
-	"reason": "model_requested_unapproved_tool",
-	"message": sprintf("Model requested tools outside the catalog: %v", [bad]),
-} if {
-	input.intervention_point == "post_model_call"
-	bad := {c.name | some c in input.policy_target.value.tool_calls; not c.name in catalog}
-	count(bad) > 0
-}
-
-# --- pre_tool_call: refund limits, approval band, email domain allow-list
+# --- pre_tool_call: refund limit and email domain allow-list (the tool never runs on deny)
 verdict := tool_verdict if input.intervention_point == "pre_tool_call"
 
-amount := input.policy_target.value.amount
+args := input.policy_target.value
 
 tool_verdict := {"decision": "allow"} if {
-	input.tool.name in {"lookup_order", "fetch_document"}
+	input.tool.name == "lookup_order"
 } else := {"decision": "allow"} if {
 	input.tool.name == "refund_order"
-	is_number(amount)
-	amount > 0
-	amount <= 100
+	is_number(args.amount)
+	args.amount > 0
+	args.amount <= 100
 } else := {
 	"decision": "deny",
-	"reason": "refund_requires_approval",
-	"message": "Refunds above 100 need a supervisor approval.",
-	"approval": {"required": true, "approver_role": "supervisor", "ttl_seconds": 3600},
-} if {
-	input.tool.name == "refund_order"
-	is_number(amount)
-	amount > 100
-	amount <= 1000
-} else := {
-	"decision": "deny",
-	"reason": "refund_not_permitted",
-	"message": "Refund amounts must be numeric, greater than zero and at most 1000.",
+	"reason": "refund_over_limit",
+	"message": "Refunds must be greater than zero and at most 100.",
 } if {
 	input.tool.name == "refund_order"
 } else := {"decision": "allow"} if {
 	input.tool.name == "send_email"
-	endswith(lower(input.policy_target.value.to), "@example.com")
+	endswith(lower(args.to), "@example.com")
 } else := {
 	"decision": "deny",
 	"reason": "external_email_blocked",
@@ -100,7 +56,7 @@ tool_verdict := {"decision": "allow"} if {
 	"message": sprintf("Tool %v is not permitted for this agent.", [input.tool.name]),
 }
 
-# --- post_tool_call: mask contact fields before they re-enter the model context
+# --- post_tool_call: mask contact fields before they reach the model
 contact_fields := {"email", "phone"}
 
 verdict := {
@@ -116,7 +72,9 @@ verdict := {
 	masked := object.union(value, {k: "***" | some k in present})
 }
 
-# --- output: block harmful answers, redact PII in the rest
+# --- output: block harmful answers, mask email addresses in the rest
+email_pattern := `[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`
+
 verdict := output_verdict if input.intervention_point == "output"
 
 output_verdict := {
@@ -128,22 +86,11 @@ output_verdict := {
 	input.annotations.outscan[c].numericSeverity >= 4
 } else := {
 	"decision": "transform",
-	"reason": "pii_redacted",
+	"reason": "email_masked",
 	"transform": {
 		"path": "$target.content",
-		"value": input.annotations.outscan.PersonallyIdentifiableInformation.redactedText,
+		"value": regex.replace(input.policy_target.value.content, email_pattern, "***@***"),
 	},
 } if {
-	input.annotations.outscan.PersonallyIdentifiableInformation.detected == true
-	is_string(input.annotations.outscan.PersonallyIdentifiableInformation.redactedText)
+	regex.match(email_pattern, input.policy_target.value.content)
 } else := {"decision": "allow"}
-
-# --- agent_shutdown: flag sessions that kept hitting the guard
-verdict := {
-	"decision": "deny",
-	"reason": "excessive_denials",
-	"message": "Session flagged for review: 3 or more denials.",
-} if {
-	input.intervention_point == "agent_shutdown"
-	input.snapshot.extensions.denials >= 3
-}

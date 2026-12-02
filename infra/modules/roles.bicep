@@ -3,34 +3,35 @@ param userPrincipalId string = ''
 @allowed(['User', 'ServicePrincipal'])
 param userPrincipalType string = 'User'
 param apimPrincipalId string
-param contentSafetyPrincipalId string
+param apimName string
 param aiServicesName string
 param contentSafetyName string
 param storageName string
 param registryName string
 
 var r = {
-  openAiUser: '5e0bd9bd-7b93-4f28-af87-19fc36ad61bd'
   cogUser: 'a97b65f3-24c7-4388-baec-2e87135dc908'
   aiUser: '53ca6127-db72-4b80-b1b0-d745d6d5456d'
   cogContributor: '25fbc0a9-bd7c-42a3-aa1a-3b75d497ee68'
   blobContributor: 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
   acrPull: '7f951dda-4ed3-4680-a7ca-43fe172d538d'
+  apimContributor: '312a565d-c81f-4fd8-895a-4e21e48d571c'
 }
 
 resource foundry 'Microsoft.CognitiveServices/accounts@2025-06-01' existing = { name: aiServicesName }
 resource contentSafety 'Microsoft.CognitiveServices/accounts@2025-06-01' existing = { name: contentSafetyName }
 resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' existing = { name: storageName }
 resource registry 'Microsoft.ContainerRegistry/registries@2023-07-01' existing = { name: registryName }
+resource apim 'Microsoft.ApiManagement/service@2023-09-01-preview' existing = { name: apimName }
 
-// Principals that run the app: the container app identity, and the developer for local runs.
+// Principals that run the control plane app: the container app identity, and the developer for local runs.
 var runners = concat(
   [{ id: appPrincipalId, type: 'ServicePrincipal' }],
   empty(userPrincipalId) ? [] : [{ id: userPrincipalId, type: userPrincipalType }]
 )
 
-// Foundry: model calls, agents, Content Safety + Language annotators.
-var foundryRoles = [r.openAiUser, r.cogUser, r.aiUser]
+// Foundry: create / update the prompt agents (AI User) and their per-agent MCP tool connections (Contributor).
+var foundryRoles = [r.aiUser, r.cogUser, r.cogContributor]
 
 resource foundryAssign 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for item in flatten(map(runners, p => map(foundryRoles, role => { p: p, role: role }))): {
   scope: foundry
@@ -42,7 +43,7 @@ resource foundryAssign 'Microsoft.Authorization/roleAssignments@2022-04-01' = [f
   }
 }]
 
-// Agent Controls: publish raiRegos / raiPolicies (Contributor) and call Unified Moderate (User).
+// Agent Controls: publish raiRegos / raiPolicies (Contributor); User lets a developer probe Unified Moderate.
 var csRoles = [r.cogContributor, r.cogUser]
 
 resource csAssign 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for item in flatten(map(runners, p => map(csRoles, role => { p: p, role: role }))): {
@@ -75,10 +76,21 @@ resource acrAssign 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   }
 }
 
-// APIM gateway calls Prompt Shields with its managed identity.
-resource apimAssign 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  scope: foundry
-  name: guid(foundry.id, apimPrincipalId, r.cogUser)
+// The app updates the per-tenant routing named values when a policy is activated and published.
+resource appApimAssign 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: apim
+  name: guid(apim.id, appPrincipalId, r.apimContributor)
+  properties: {
+    principalId: appPrincipalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', r.apimContributor)
+  }
+}
+
+// APIM (data plane) evaluates every point with hosted Unified Moderate ...
+resource apimAcsAssign 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: contentSafety
+  name: guid(contentSafety.id, apimPrincipalId, r.cogUser)
   properties: {
     principalId: apimPrincipalId
     principalType: 'ServicePrincipal'
@@ -86,13 +98,13 @@ resource apimAssign 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   }
 }
 
-// The Agent Controls serving identity may call the model for LLM-judge annotators.
-resource csServingAssign 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+// ... and invokes the Foundry agents (Responses API with agent_reference).
+resource apimFoundryAssign 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   scope: foundry
-  name: guid(foundry.id, contentSafetyPrincipalId, r.openAiUser)
+  name: guid(foundry.id, apimPrincipalId, r.aiUser)
   properties: {
-    principalId: contentSafetyPrincipalId
+    principalId: apimPrincipalId
     principalType: 'ServicePrincipal'
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', r.openAiUser)
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', r.aiUser)
   }
 }

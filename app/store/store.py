@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
-import os
 import re
 import time
 from pathlib import Path
@@ -17,17 +16,13 @@ from pathlib import Path
 from app.config import settings
 
 TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "policies" / "templates"
+SCHEMA = 2
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
 
 
 def slug_ok(value: str) -> bool:
     return bool(_SLUG.match(value or ""))
 
-
-def _subst(text: str) -> str:
-    env = {"AZURE_OPENAI_ENDPOINT": settings.openai_endpoint or "https://example.invalid/",
-           "MODEL_DEPLOYMENT": settings.model_deployment}
-    return re.sub(r"\$\{([A-Z_]+)\}", lambda m: env.get(m.group(1), os.getenv(m.group(1), m.group(0))), text)
 
 
 def list_templates() -> list[dict]:
@@ -43,15 +38,14 @@ def load_template(name: str) -> dict:
     d = TEMPLATES_DIR / name
     if not slug_ok(name) or not d.is_dir():
         raise KeyError(name)
-    manifest = json.loads(_subst((d / "policy.json").read_text(encoding="utf-8")))
+    manifest = json.loads((d / "policy.json").read_text(encoding="utf-8"))
     return {"manifest": manifest, "modules": {name: (d / "policy.rego").read_text(encoding="utf-8")}}
 
 
-def _agent(aid, name, instructions, tools, template, run_mode="host-loop", engine="local"):
+def _agent(aid, name, instructions, tools, template):
     tpl = load_template(template)
     return {
         "id": aid, "name": name, "instructions": instructions, "tools": tools,
-        "run_mode": run_mode, "engine": engine, "on_error": "deny",
         "active_version": 1, "foundry": None,
         "versions": [{"version": 1, "status": "active", "note": f"seeded from template {template}",
                       "created": time.time(), "template": template, "hosted": None, **tpl}],
@@ -60,15 +54,16 @@ def _agent(aid, name, instructions, tools, template, run_mode="host-loop", engin
 
 def seed_state() -> dict:
     return {
+        "schema": SCHEMA,
         "tenants": [
             {
                 "id": "contoso-retail", "name": "Contoso Retail", "apim_product": "contoso-retail",
                 "description": "Fictitious online retailer. Support and knowledge-base agents.",
-                "agent_controls_endpoint": "",
                 "agents": [
                     _agent("support-agent", "Customer support",
                            "You are Contoso Retail's customer support agent. Use the tools to look up orders, "
-                           "issue refunds and email customers. Be brief. Never invent order data.",
+                           "issue refunds and email customers. Be brief. Never invent order data. If a tool "
+                           "returns an error or is blocked by policy, tell the user it could not be done and why.",
                            ["lookup_order", "refund_order", "send_email"], "support-guard"),
                     _agent("kb-agent", "Knowledge base",
                            "You answer questions using Contoso Retail knowledge-base documents. Always call "
@@ -80,7 +75,6 @@ def seed_state() -> dict:
             {
                 "id": "fabrikam-finance", "name": "Fabrikam Finance", "apim_product": "fabrikam-finance",
                 "description": "Fictitious finance company. Treasury agent with strict transfer controls.",
-                "agent_controls_endpoint": "",
                 "agents": [
                     _agent("treasury-agent", "Treasury operations",
                            "You are Fabrikam's treasury operations agent. Use transfer_funds to move money "
@@ -145,7 +139,11 @@ class Store:
         self.lock = asyncio.Lock()
 
     async def load(self) -> None:
-        self.state = await self.backend.read() or seed_state()
+        state = await self.backend.read()
+        # State written by an older design of this demo (different policies and fields) is replaced.
+        if not state or state.get("schema") != SCHEMA:
+            state = seed_state()
+        self.state = state
         await self.backend.write(self.state)
 
     async def save(self) -> None:
@@ -184,7 +182,7 @@ class Store:
         async with self.lock:
             if any(t["id"] == tenant["id"] for t in self.tenants()):
                 raise ValueError("tenant exists")
-            t = {"agents": [], "agent_controls_endpoint": "", "apim_product": tenant["id"], **tenant}
+            t = {"agents": [], "apim_product": tenant["id"], **tenant}
             self.tenants().append(t)
             await self.save()
             return t
@@ -194,14 +192,13 @@ class Store:
             t = self.tenant(tid)
             for a in t["agents"]:
                 if a["id"] == agent["id"]:
-                    for k in ("name", "instructions", "tools", "run_mode", "engine", "on_error"):
+                    for k in ("name", "instructions", "tools"):
                         if k in agent:
                             a[k] = agent[k]
                     await self.save()
                     return a
             new = _agent(agent["id"], agent.get("name", agent["id"]), agent["instructions"], agent.get("tools", []),
-                         template or "content-safety", agent.get("run_mode", "host-loop"), agent.get("engine", "local"))
-            new["on_error"] = agent.get("on_error", "deny")
+                         template or "content-safety")
             t["agents"].append(new)
             await self.save()
             return new

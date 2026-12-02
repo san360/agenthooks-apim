@@ -35,9 +35,6 @@ param webImage string = ''
 @description('APIM publisher email (required by APIM; use a placeholder or your own address).')
 param publisherEmail string = 'admin@contoso.example'
 
-@description('Enable a Prompt Shields check inside the APIM gateway (defense in depth before the app).')
-param gatewayPromptShield bool = true
-
 var tags = { 'azd-env-name': environmentName, app: 'agenthooks-apim' }
 var token = toLower(uniqueString(subscription().id, environmentName, location))
 
@@ -88,12 +85,12 @@ module apim 'modules/apim.bicep' = {
     tags: tags
     token: token
     publisherEmail: publisherEmail
-    backendUrl: '${appUrl}/api/gateway'
     sharedSecret: apimSharedSecret
     appInsightsId: monitoring.outputs.appInsightsId
     appInsightsConnectionString: monitoring.outputs.appInsightsConnectionString
-    aiServicesEndpoint: ai.outputs.aiServicesEndpoint
-    gatewayPromptShield: gatewayPromptShield
+    appUrl: appUrl
+    foundryProjectEndpoint: ai.outputs.projectEndpoint
+    agentControlsEndpoint: ai.outputs.contentSafetyEndpoint
   }
 }
 
@@ -105,7 +102,7 @@ module roles 'modules/roles.bicep' = {
     userPrincipalId: principalId
     userPrincipalType: principalType
     apimPrincipalId: apim.outputs.principalId
-    contentSafetyPrincipalId: ai.outputs.contentSafetyPrincipalId
+    apimName: apim.outputs.name
     aiServicesName: ai.outputs.aiServicesName
     contentSafetyName: ai.outputs.contentSafetyName
     storageName: core.outputs.storageName
@@ -131,13 +128,15 @@ module app 'modules/app.bicep' = {
     sharedSecret: apimSharedSecret
     env: {
       FOUNDRY_PROJECT_ENDPOINT: ai.outputs.projectEndpoint
-      AZURE_OPENAI_ENDPOINT: ai.outputs.openAiEndpoint
+      FOUNDRY_PROJECT_RESOURCE_ID: ai.outputs.projectId
       MODEL_DEPLOYMENT: ai.outputs.modelDeployment
-      CONTENT_SAFETY_ENDPOINT: ai.outputs.aiServicesEndpoint
       AGENT_CONTROLS_ENDPOINT: ai.outputs.contentSafetyEndpoint
       AGENT_CONTROLS_RESOURCE_ID: ai.outputs.contentSafetyId
       STORAGE_ACCOUNT_URL: core.outputs.storageBlobEndpoint
       APIM_GATEWAY_URL: apim.outputs.gatewayUrl
+      APIM_RESOURCE_ID: apim.outputs.id
+      APIM_SYNC: 'true'
+      BOOTSTRAP_ON_STARTUP: 'true'
       APPLICATIONINSIGHTS_CONNECTION_STRING: monitoring.outputs.appInsightsConnectionString
       OTEL_SERVICE_NAME: 'agenthooks-web'
     }
@@ -149,13 +148,13 @@ output AZURE_RESOURCE_GROUP string = rg.name
 output AZURE_CONTAINER_REGISTRY_ENDPOINT string = core.outputs.registryLoginServer
 output SERVICE_WEB_URI string = app.outputs.uri
 output FOUNDRY_PROJECT_ENDPOINT string = ai.outputs.projectEndpoint
-output AZURE_OPENAI_ENDPOINT string = ai.outputs.openAiEndpoint
+output FOUNDRY_PROJECT_RESOURCE_ID string = ai.outputs.projectId
 output MODEL_DEPLOYMENT string = ai.outputs.modelDeployment
-output CONTENT_SAFETY_ENDPOINT string = ai.outputs.aiServicesEndpoint
 output AGENT_CONTROLS_ENDPOINT string = ai.outputs.contentSafetyEndpoint
 output AGENT_CONTROLS_RESOURCE_ID string = ai.outputs.contentSafetyId
 output APIM_GATEWAY_URL string = apim.outputs.gatewayUrl
 output APIM_NAME string = apim.outputs.name
+output APIM_RESOURCE_ID string = apim.outputs.id
 output APPLICATIONINSIGHTS_CONNECTION_STRING string = monitoring.outputs.appInsightsConnectionString
 output APPLICATIONINSIGHTS_NAME string = monitoring.outputs.appInsightsName
 output LOG_ANALYTICS_WORKSPACE_ID string = monitoring.outputs.logAnalyticsCustomerId

@@ -1,0 +1,33 @@
+<!-- GET /agents/agents : the calling tenant's agents with their active published policy. -->
+<policies>
+  <inbound>
+    <base />
+    <return-response>
+      <set-status code="200" reason="OK" />
+      <set-header name="Content-Type" exists-action="override">
+        <value>application/json</value>
+      </set-header>
+      <set-body>@{
+        var r = JObject.Parse((string)context.Variables["routing"]);
+        var agents = new JArray();
+        foreach (var p in r.Properties()) {
+          agents.Add(new JObject(
+            new JProperty("agent", p.Name),
+            new JProperty("policy", p.Value["p"]),
+            new JProperty("version", p.Value["v"]),
+            new JProperty("foundry_agent", p.Value["f"])));
+        }
+        return new JObject(new JProperty("tenant", (string)context.Variables["tenant"]), new JProperty("agents", agents)).ToString();
+      }</set-body>
+    </return-response>
+  </inbound>
+  <backend>
+    <base />
+  </backend>
+  <outbound>
+    <base />
+  </outbound>
+  <on-error>
+    <base />
+  </on-error>
+</policies>

@@ -1,155 +1,94 @@
-# Architecture and enforcement boundaries
+# Architecture
 
-```mermaid
-flowchart LR
-    UI[Browser control plane] -->|admin key| APP[FastAPI hook host]
-    CLIENT[API client] -->|tenant subscription key| APIM[APIM product policy]
-    APIM --> SHIELD[Azure Prompt Shields]
-    APIM -->|shared secret + product tenant| APP
-    APP --> STORE[(Policy versions: private Blob)]
-    APP --> LOCAL[Local Rego + real Azure annotators]
-    APP --> HOSTED[Agent Controls Unified Moderate]
-    APP -->|publish manifest + Rego via ARM| POLICY[raiPolicies / raiRegos]
-    HOSTED --> POLICY
-    APP -->|host-loop| MODEL[Foundry model deployment]
-    APP -->|foundry-agent: Responses API| AGENT[Foundry prompt agents]
-    APP --> TOOLS[Fictitious business tools]
-    APP --> OTEL[OpenTelemetry]
-    APIM --> INSIGHTS[Application Insights]
-    OTEL --> INSIGHTS
+## Components
+
+| Component | Role |
+| --- | --- |
+| **Control plane app** (FastAPI + vanilla JS, Container Apps) | Author, validate, version, activate and publish per-agent policies; sync Foundry agents and their MCP connections; write the APIM routing; show gateway decisions. Admin API protected by `x-admin-key`. Also hosts the MCP tool server at `/mcp/` (reachable only with the gateway secret). |
+| **Agent Controls** (Content Safety account) | Stores the published policies (ARM `raiPolicies` + `raiRegos`) and evaluates them through `content:unifiedModerate`. |
+| **APIM** (Consumption) | The data plane. Tenant products, agent invocation API, MCP tool API, and the shared `agent-controls-moderate` policy fragment that calls Unified Moderate with APIM's managed identity. |
+| **Foundry** (account + project, `gpt-4.1-nano`) | Runs the prompt agents. Each agent has one MCP tool whose project connection points at APIM. |
+| **Blob storage** (private endpoint) | Control plane state (tenants, agents, policy versions). |
+| **Application Insights / Log Analytics** | APIM traces (one per gateway decision), app telemetry, Foundry run correlation. |
+
+## Policy lifecycle (control plane)
+
+1. **Author** `policy.json` (ACS `0.4.0-alpha.1` manifest) and Rego modules in the Policies tab.
+2. **Validate**: structural checks in the app (ACS version, Rego policy/query ↔ module package,
+   governed points limited to `input`, `output`, `pre_tool_call`, `post_tool_call` with the right
+   targets, annotators, tools catalog for tool points). Agent Controls compiles the Rego on publish.
+3. **Save version**: immutable version stored with its content hash.
+4. **Publish** (also done by Activate when needed): `app/store/publisher.py` PUTs the Rego modules as `raiRegos` and the manifest as a
+   `raiPolicies` resource on the Content Safety account (ARM `2026-11-15-preview`). Names are
+   content-addressed (`<tenant>-<agent>-v<n>-<hash>`), so republishing identical content is a no-op
+   and a new version never overwrites what APIM is currently using.
+5. **Activate**: marks the version as the one the agent uses, publishing it first if needed.
+6. **APIM uses it**: `app/store/apim_sync.py` writes the named value `agent-policies-<tenant>`
+   (base64 JSON `{agent: {p: policyId, v: version, f: foundryAgentName}}`) over ARM. Only the active
+   **and** published version is routed. The deployed app also reconciles periodically, so a
+   missed write heals itself. A newly published policy is usable by Unified Moderate after roughly
+   30–40 seconds.
+
+## Data plane (APIM)
+
+```text
+POST /agents/invoke  {"agent", "message", "previous_response_id"?}
+  product policy   : tenant := product; drop x-tenant-id; routing := agent-policies-<tenant>
+  inbound          : agent in routing? else 404 → input moderation → deny 403 / error 503 / transform rewrites the message
+  backend          : Foundry Responses API, agent_reference = routing.f (APIM managed identity)
+  outbound         : output moderation on the final answer → deny 403 / transform rewrites text
+  response         : JSON with the answer and `decisions` (every gateway decision of this request)
+
+POST /mcp/{agent}    (MCP streamable HTTP, JSON-RPC)
+  product policy   : as above (Foundry sends the tenant key from the agent's connection)
+  inbound          : tools/call → pre_tool_call moderation → deny = MCP result isError, no backend call; transform = rewritten arguments
+  backend          : app /mcp/ with the gateway shared secret
+  outbound         : post_tool_call moderation on the result → deny = error result / transform = rewritten
 ```
 
-The UI is a control plane for trusted administrators, not a tenant end-user portal.
-It can manage every logical tenant. The APIM channel is the tenant-scoped data plane.
-Container Apps reaches blob storage through private DNS and a private endpoint;
-inference/safety/APIM endpoints remain public and authenticated with Entra identities.
+Other MCP methods (`initialize`, `tools/list`, notifications) pass through without moderation.
 
-The [Agent Hooks engineering article](https://commandline.microsoft.com/agent-hooks-framework-neutral-ai-governance-contract/)
-motivates enforcement in the execution path rather than observe-only callbacks.
-The [Agent Controls announcement](https://commandline.microsoft.com/introducing-agent-controls-an-enterprise-control-plane-for-agent-behavior/)
-separates centrally managed decisions from host-side enforcement. This demo follows
-those boundaries: a policy refusal must stop dispatch, transformed values must be
-the consumed values, and hashes/versions make the evaluated action auditable. This
-does not claim upstream conformance certification.
+The fragment `infra/policies/moderate.xml` builds the Unified Moderate request:
+`policyId`, `source` (the point), `content`, and for tool points `toolName`, `toolCallId`,
+`toolArguments`, `toolResultIsError`; `context` carries only `agentId` (`<tenant>/<agent>`),
+`sessionId`, `sequence` and an `extensions` JSON string (tenant, gateway, APIM request ID). It maps
+the response to `allow | deny | transform | error`, fails closed on any service error or
+inconsistent verdict, and treats `400 "does not govern requested source"` as `allow` with reason
+`not_governed`. Each decision is written as an APIM `trace` (source `agent-controls`) and posted
+one-way to the app's `/api/gateway/decisions` for the Monitoring tab.
 
-## Eight interception points
+### Points not covered
 
-| Point | Canonical target | Example enforcement |
-| --- | --- | --- |
-| `agent_startup` | `$snap.agent_init` | Reject tools outside the catalog; require an approved model |
-| `input` | `$snap.input` | Content Safety and Prompt Shields reject harmful/injection input |
-| `pre_model_call` | `$snap.messages` | Reject oversized message lists |
-| `post_model_call` | `$snap.response` | Reject unknown requested tools or parallel treasury actions |
-| `pre_tool_call` | `$snap.tool_call.args` | Refund/transfer thresholds, approvals, email destinations |
-| `post_tool_call` | `$snap.tool_result.value` | Mask contact fields; withhold poisoned retrieved documents |
-| `output` | `$snap.output` | Harm blocking and Language PII redaction |
-| `agent_shutdown` | `$snap.summary` | Audit flag when denial/tool-call budgets are exceeded |
+`agent_startup`, `pre_model_call`, `post_model_call` and `agent_shutdown` happen inside Foundry and
+never cross the gateway; hosted Unified Moderate documents only the four sources above. The policy
+validator rejects manifests that govern them, so the UI cannot suggest coverage that does not exist.
+Streaming responses are not supported: APIM must see the whole answer to moderate it.
 
-Shutdown is after actions have happened: a deny flags the run; it cannot undo tools.
-A denied tool is never dispatched, while a denied tool **result** cannot undo an
-already executed operation. Transformations change what downstream steps consume.
-An unbound point allows with `no_policy_bound`, visible in coverage and records.
-Review bindings as well as policy logic.
+## Foundry agents and MCP connections
 
-The lifecycle targets follow the Agent Hooks schema:
-`agent_init = {"tools_registered":[...]}` and
-`summary = {"reason":"completed|error|cancelled"}`.
-Host-only metadata (model, run mode, channel, counts) travels in `extensions`.
-Local Rego sees it at `input.snapshot.extensions`.
+Foundry calls an MCP tool at the **project connection's target URL**, not at the path of the tool's
+`server_url`. The app therefore creates one connection per agent, `apim-<tenant>-<agent>`
+(category `RemoteTool`, target `APIM /mcp/<agent>`, custom key `Ocp-Apim-Subscription-Key` = the
+tenant's key), with an ARM PUT on the project before syncing the agent. Agent names in Foundry are
+collision-safe (`<tenant>-<agent>`). Foundry caches connection credentials for about two minutes.
 
-All eight points are implemented in both app-owned run modes. For a registered
-Foundry prompt agent, pre/post model hooks wrap each Responses round-trip, not hidden
-model/tool execution inside Foundry. The app executes the registered function tools.
-Server-side stored instructions and previous Responses context are not fully exposed
-to the host's `pre_model_call` target. This is not a Foundry hosted-agent container
-or an automatic instrumentation layer for unrelated agents.
+## Tenancy
 
-## Evaluation choices
+- Tenant = APIM product + subscription key + its agents. Two seeded: `contoso-retail` (60 rpm),
+  `fabrikam-finance` (30 rpm).
+- The product policy sets the tenant; a caller's `x-tenant-id` is deleted.
+- Agents are resolved only inside the tenant's routing: another tenant's agent is 404, a missing or
+  wrong key is 401 (APIM).
+- The MCP server is reachable only from APIM (shared secret header added by the API policy; the app
+  rejects requests without it). Each agent's connection carries its own tenant's key, so a tool call
+  for another tenant's agent is also 404.
+- This demonstrates gateway-level isolation; it is not a production multi-tenant design (shared app,
+  shared Foundry project, shared state).
 
-| Engine | Evaluation path | Availability behavior |
-| --- | --- | --- |
-| `local` | `regopy` evaluates manifest-selected Rego; Azure safety/shield/PII services annotate | Annotator/evaluator errors deny by default |
-| `hosted` | Unified Moderate at its four documented sources; local Rego at lifecycle/model points | Missing publication or service/schema errors at hosted sources deny by default |
-| `hybrid` | Local at all points; hosted at the four documented sources | Most restrictive verdict wins; if hosted fails, local verdict is used with `hosted_unavailable` |
+## State and seeding
 
-Hybrid's hosted failure behavior is an explicit availability tradeoff, **not**
-strict enforcement of both services during an outage. `on_error=continue` is a
-separate, deliberate fail-open setting and is visibly flagged; leave it at `deny`.
-The local evaluator is this project's implementation over `regopy`, not the upstream
-ACS Python runtime. Artifact compatibility does not imply identical classifier results.
-
-The hosted preview accepted spec-shaped events at all eight points during live
-testing, but a negative shutdown-metadata check returned allow rather than the
-expected deny. The current Learn documentation lists only `input`, `output`,
-`pre_tool_call`, `post_tool_call` for Unified Moderate. Accordingly **all engine modes
-enforce lifecycle/model points locally**, using the same active manifest/Rego, with
-`hosted_not_applicable` visible in hosted/hybrid timelines. We do not rely on accepted
-requests as proof of supported enforcement. Only input/output/tool targets support
-hosted transformations.
-
-## Versioning and publication
-
-An agent has a list of immutable-in-the-UI versions and one `active_version`.
-Editing produces a draft; Activate switches subsequent invocations, not in-flight
-runs. Publish uploads version-qualified Rego resources, then a policy referencing
-them. ARM resource names include tenant, agent, version and a digest of the manifest
-and modules. Long names retain a hash suffix. Independent local/deployed stores
-therefore cannot collide merely because they both have a different "version 1".
-
-Activation and publication are distinct. Publish alone does not activate; activating
-an unpublished version works locally but fails in hosted mode. Rollback activates
-an earlier version; no service deletion is needed. The current demo assumes a single
-policy writer; it does not implement distributed optimistic concurrency or validate
-existing ARM resource contents on an idempotent republish.
-
-## Logical multi-tenancy
-
-The seeded topology is:
-
-| Tenant | Agent | Policy |
-| --- | --- | --- |
-| `contoso-retail` | `support-agent` | Eight-point support controls |
-| `contoso-retail` | `kb-agent` | Grounding and retrieved-document protection |
-| `fabrikam-finance` | `treasury-agent` | Financial thresholds and stricter safety |
-
-The host resolves an agent inside the selected tenant and selects that agent's active
-policy. Foundry agent names and ARM policy names are tenant-qualified. APIM gives each
-seeded tenant a product/subscription, sets `x-tenant-id` with `exists-action=override`,
-and applies tenant throttling. Backend gateway endpoints require an APIM-only shared
-secret. A caller-supplied tenant header must not choose another tenant.
-
-This is **logical** isolation within one Azure subscription/project, identity and
-state document. Tenant policy owners are not independent Azure principals. The admin
-key can manage all tenants; compromising it or the app identity compromises all of
-them. A custom tenant safety endpoint alone is not full isolation: policy resource
-IDs, identities, network boundaries and storage partitions must also align.
-
-Adding a tenant in the UI creates local application state, not an APIM product or a
-separate Foundry project. Add its product/subscription and key mapping in infrastructure
-before gateway use. For production use Entra authentication/authorization, per-tenant
-RBAC and managed identities, validated endpoint allow-lists, separate resource/project
-boundaries as appropriate, partitioned durable state and audited deployment pipelines.
-
-## Approvals and privacy
-
-An approval is a deny carrying approval metadata. The host stores the exact reviewed
-context and binds it to a SHA-256 identity. Argument changes are refused, expired or
-rejected approvals cannot execute, and approved pre-tool actions get a post-tool hook.
-It is a demo admin workflow, not an identity-backed supervisor entitlement system.
-
-Policy state persists to Blob in Azure or an atomic file replacement locally.
-Approvals, synthetic transactions and the UI's recent-run/record buffers are in
-memory and disappear on restart. The deployment intentionally caps replicas at one.
-Scale-out requires durable approvals, atomic execution/idempotency and concurrent
-version storage before increasing this limit.
-Quiesce administrative writes during deployments: even with a one-replica limit,
-old and new revisions can overlap during replacement. Whole-document Blob writes
-have no ETag conflict protection and can overwrite changes made by another revision.
-Wait for revision activation and drain in-flight writes before continuing the demo.
-
-Hook records/spans contain decisions, tenant/agent IDs, versions, timings and content
-hashes, not target payloads by default. Hashes are correlation identifiers, not
-anonymization. Approval details can contain tool arguments. Models and safety services
-receive prompt/target content; errors can contain service diagnostics. Do not enable
-`AGENT_HOOKS_CAPTURE_CONTENT` with sensitive data, and apply retention/access controls
-to logs even with capture off.
+State is a single JSON document in Blob (or `.data/` locally) with a `schema` number. When the
+schema changes, the state is reseeded from `app/policies/templates`. The deployed app
+(`BOOTSTRAP_ON_STARTUP=true`) publishes any unpublished active version, syncs Foundry agents and
+connections and writes the APIM routing at startup. Writes replace the whole document, so wait for
+a new revision to be ready before admin writes during a deploy.

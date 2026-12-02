@@ -1,8 +1,8 @@
 # Writes .env for local runs from the current azd environment (no secrets are committed).
 $ErrorActionPreference = 'Stop'
-$keys = 'FOUNDRY_PROJECT_ENDPOINT','AZURE_OPENAI_ENDPOINT','MODEL_DEPLOYMENT','CONTENT_SAFETY_ENDPOINT',
-        'AGENT_CONTROLS_ENDPOINT','AGENT_CONTROLS_RESOURCE_ID','APIM_GATEWAY_URL',
-        'APPLICATIONINSIGHTS_CONNECTION_STRING','SERVICE_WEB_URI','AZURE_RESOURCE_GROUP','APIM_NAME'
+$keys = 'FOUNDRY_PROJECT_ENDPOINT','FOUNDRY_PROJECT_RESOURCE_ID','MODEL_DEPLOYMENT','AGENT_CONTROLS_ENDPOINT','AGENT_CONTROLS_RESOURCE_ID',
+        'APIM_GATEWAY_URL','APIM_RESOURCE_ID','APPLICATIONINSIGHTS_CONNECTION_STRING','SERVICE_WEB_URI',
+        'AZURE_RESOURCE_GROUP','APIM_NAME'
 $values = @{}
 foreach ($line in (azd env get-values)) {
     if ($line -match '^([A-Z0-9_]+)="?(.*?)"?$') { $values[$Matches[1]] = $Matches[2] }
@@ -13,6 +13,9 @@ $out += 'OTEL_SERVICE_NAME=agenthooks-local'
 $out += 'DATA_DIR=.data'
 # Local runs keep state in .data/ (file backend) so they never clash with the deployed app.
 $out += 'STORAGE_ACCOUNT_URL='
+# Only the deployed app writes APIM routing; locally the Monitoring feed is read from the deployed app.
+$out += 'APIM_SYNC=false'
+if ($values['SERVICE_WEB_URI']) { $out += "DEPLOYED_APP_URL=$($values['SERVICE_WEB_URI'])" }
 
 # The APIM shared secret and tenant subscription keys let the local UI call through the gateway.
 if ($values['APIM_NAME'] -and $values['AZURE_RESOURCE_GROUP']) {

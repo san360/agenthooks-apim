@@ -1,0 +1,22 @@
+<!-- Product (tenant) policy. The product, not the caller, decides the tenant: headers such as
+     x-tenant-id sent by a client are ignored. The tenant's agent routing comes from the named value
+     agent-policies-__TENANT__ (base64 JSON {agent: {p: policy, v: version, f: foundry agent}}),
+     which the control plane app updates when a policy version is activated and published. -->
+<policies>
+  <inbound>
+    <base />
+    <rate-limit calls="__RPM__" renewal-period="60" />
+    <set-variable name="tenant" value="__TENANT__" />
+    <set-variable name="routing" value="@(System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64String("{{agent-policies-__TENANT__}}")))" />
+    <set-header name="x-tenant-id" exists-action="delete" />
+  </inbound>
+  <backend>
+    <base />
+  </backend>
+  <outbound>
+    <base />
+  </outbound>
+  <on-error>
+    <base />
+  </on-error>
+</policies>

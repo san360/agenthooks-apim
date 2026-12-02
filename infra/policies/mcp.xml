@@ -1,0 +1,170 @@
+<!-- MCP tool server API: /mcp/{agent}. The Foundry agent's MCP tool points here; the tool server
+     (the app's /mcp/ route) is only reachable with the gateway secret that APIM adds.
+     pre_tool_call  : evaluated on every JSON-RPC tools/call request before the tool runs.
+     post_tool_call : evaluated on the tool result before it returns to the agent.
+     A deny becomes an MCP tool error result (isError: true) so the agent sees why and the tool never runs. -->
+<policies>
+  <inbound>
+    <base />
+    <set-variable name="api" value="mcp" />
+    <set-variable name="agent" value="@(context.Request.MatchedParameters.GetValueOrDefault("agent", ""))" />
+    <set-variable name="route" value="@{
+        var r = JObject.Parse((string)context.Variables["routing"]);
+        var a = r[(string)context.Variables["agent"]];
+        return a == null ? "" : a.ToString(Newtonsoft.Json.Formatting.None);
+      }" />
+    <choose>
+      <when condition="@(((string)context.Variables["route"]).Length == 0)">
+        <return-response>
+          <set-status code="404" reason="Not Found" />
+          <set-header name="Content-Type" exists-action="override">
+            <value>application/json</value>
+          </set-header>
+          <set-body>{"error":"agent not found for this tenant, or it has no active published policy"}</set-body>
+        </return-response>
+      </when>
+    </choose>
+    <set-variable name="rpc" value="@{
+        if (context.Request.Method != "POST") { return ""; }
+        try {
+          var j = JObject.Parse(context.Request.Body?.As<string>(preserveContent: true) ?? "");
+          return j.ToString(Newtonsoft.Json.Formatting.None);
+        } catch (Exception) { return ""; }
+      }" />
+    <set-variable name="rpcMethod" value="@{
+        var s = (string)context.Variables["rpc"];
+        return s.Length == 0 ? "" : ((string)JObject.Parse(s)["method"] ?? "");
+      }" />
+    <choose>
+      <when condition="@((string)context.Variables["rpcMethod"] == "tools/call")">
+        <set-variable name="rpcId" value="@{
+            var id = JObject.Parse((string)context.Variables["rpc"])["id"];
+            return id == null ? "null" : id.ToString(Newtonsoft.Json.Formatting.None);
+          }" />
+        <set-variable name="umTool" value="@((string)JObject.Parse((string)context.Variables["rpc"])["params"]?["name"] ?? "")" />
+        <set-variable name="umToolArgs" value="@{
+            var a = JObject.Parse((string)context.Variables["rpc"])["params"]?["arguments"];
+            return a == null || a.Type == JTokenType.Null ? "{}" : a.ToString(Newtonsoft.Json.Formatting.None);
+          }" />
+        <set-variable name="umToolCallId" value="@("mcp-" + context.RequestId.ToString())" />
+        <set-variable name="umToolIsError" value="@(false)" />
+        <set-variable name="umPoint" value="pre_tool_call" />
+        <set-variable name="umContent" value="@((string)context.Variables["umToolArgs"])" />
+        <!--MODERATE-->
+        <choose>
+          <when condition="@((string)context.Variables["umDecision"] == "deny" || (string)context.Variables["umDecision"] == "error")">
+            <return-response>
+              <set-status code="200" reason="OK" />
+              <set-header name="Content-Type" exists-action="override">
+                <value>application/json</value>
+              </set-header>
+              <set-body>@{
+                var rec = JObject.Parse((string)context.Variables["umRecord"]);
+                var text = "Blocked by policy (pre_tool_call): " + (string)rec["reason"] + " - " + (string)rec["message"] + " The tool was not executed.";
+                return new JObject(
+                  new JProperty("jsonrpc", "2.0"),
+                  new JProperty("id", JToken.Parse((string)context.Variables["rpcId"])),
+                  new JProperty("result", new JObject(
+                    new JProperty("content", new JArray(new JObject(new JProperty("type", "text"), new JProperty("text", text)))),
+                    new JProperty("isError", true)))).ToString(Newtonsoft.Json.Formatting.None);
+              }</set-body>
+            </return-response>
+          </when>
+          <when condition="@((string)context.Variables["umDecision"] == "transform")">
+            <set-variable name="umToolArgs" value="@((string)context.Variables["umTransformed"])" />
+            <set-body>@{
+              var j = JObject.Parse((string)context.Variables["rpc"]);
+              j["params"]["arguments"] = JToken.Parse((string)context.Variables["umTransformed"]);
+              return j.ToString(Newtonsoft.Json.Formatting.None);
+            }</set-body>
+          </when>
+        </choose>
+      </when>
+    </choose>
+    <set-header name="x-apim-secret" exists-action="override">
+      <value>{{agenthooks-shared-secret}}</value>
+    </set-header>
+    <set-header name="Ocp-Apim-Subscription-Key" exists-action="delete" />
+    <rewrite-uri template="/mcp/" copy-unmatched-params="false" />
+  </inbound>
+  <backend>
+    <base />
+  </backend>
+  <outbound>
+    <base />
+    <choose>
+      <when condition="@((string)context.Variables["rpcMethod"] == "tools/call" && context.Response.StatusCode == 200)">
+        <set-variable name="rpcResp" value="@{
+            try {
+              return JObject.Parse(context.Response.Body.As<string>(preserveContent: true)).ToString(Newtonsoft.Json.Formatting.None);
+            } catch (Exception) { return ""; }
+          }" />
+        <set-variable name="umContent" value="@{
+            var s = (string)context.Variables["rpcResp"];
+            if (s.Length == 0) { return ""; }
+            var parts = JObject.Parse(s)["result"]?["content"] as JArray;
+            if (parts == null) { return ""; }
+            var sb = new System.Text.StringBuilder();
+            foreach (var p in parts) {
+              if ((string)p["type"] == "text") { sb.Append((string)p["text"]); }
+            }
+            return sb.ToString();
+          }" />
+        <set-variable name="umToolIsError" value="@{
+            var s = (string)context.Variables["rpcResp"];
+            return s.Length > 0 && (bool?)JObject.Parse(s)["result"]?["isError"] == true;
+          }" />
+        <set-variable name="umDecision" value="allow" />
+        <choose>
+          <when condition="@(((string)context.Variables["umContent"]).Length > 0)">
+            <set-variable name="umPoint" value="post_tool_call" />
+            <!--MODERATE-->
+          </when>
+        </choose>
+        <choose>
+          <when condition="@(((string)context.Variables["rpcResp"]).Length == 0)">
+            <set-header name="Content-Type" exists-action="override">
+              <value>application/json</value>
+            </set-header>
+            <set-body>@(new JObject(
+                new JProperty("jsonrpc", "2.0"),
+                new JProperty("id", JToken.Parse((string)context.Variables["rpcId"])),
+                new JProperty("result", new JObject(
+                  new JProperty("content", new JArray(new JObject(new JProperty("type", "text"), new JProperty("text", "Blocked by gateway: the tool response could not be inspected (post_tool_call fails closed).")))),
+                  new JProperty("isError", true)))).ToString(Newtonsoft.Json.Formatting.None))</set-body>
+          </when>
+          <when condition="@((string)context.Variables["umDecision"] == "deny" || (string)context.Variables["umDecision"] == "error")">
+            <set-header name="Content-Type" exists-action="override">
+              <value>application/json</value>
+            </set-header>
+            <set-body>@{
+              var rec = JObject.Parse((string)context.Variables["umRecord"]);
+              var text = "Blocked by policy (post_tool_call): " + (string)rec["reason"] + " - " + (string)rec["message"] + " The tool result was discarded.";
+              return new JObject(
+                new JProperty("jsonrpc", "2.0"),
+                new JProperty("id", JToken.Parse((string)context.Variables["rpcId"])),
+                new JProperty("result", new JObject(
+                  new JProperty("content", new JArray(new JObject(new JProperty("type", "text"), new JProperty("text", text)))),
+                  new JProperty("isError", true)))).ToString(Newtonsoft.Json.Formatting.None);
+            }</set-body>
+          </when>
+          <when condition="@((string)context.Variables["umDecision"] == "transform")">
+            <set-header name="Content-Type" exists-action="override">
+              <value>application/json</value>
+            </set-header>
+            <set-body>@{
+              var j = JObject.Parse((string)context.Variables["rpcResp"]);
+              var result = (JObject)j["result"];
+              result["content"] = new JArray(new JObject(new JProperty("type", "text"), new JProperty("text", (string)context.Variables["umTransformed"])));
+              result.Remove("structuredContent");
+              return j.ToString(Newtonsoft.Json.Formatting.None);
+            }</set-body>
+          </when>
+        </choose>
+      </when>
+    </choose>
+  </outbound>
+  <on-error>
+    <base />
+  </on-error>
+</policies>

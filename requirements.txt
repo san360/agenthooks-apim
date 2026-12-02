@@ -7,7 +7,7 @@ azure-identity==1.27.0
 azure-ai-projects==2.11.0
 azure-storage-blob==12.31.1
 openai==3.59.0
-regopy==1.5.2
+mcp==2.3.0
 azure-monitor-opentelemetry==1.8.12
 opentelemetry-sdk==1.45.2
 opentelemetry-instrumentation-fastapi==0.66b2

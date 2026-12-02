@@ -4,6 +4,7 @@ import rego.v1
 
 default verdict := {"decision": "allow"}
 
+# --- input: prompt shields on the user message
 verdict := {
 	"decision": "deny",
 	"reason": "prompt_injection",
@@ -13,6 +14,7 @@ verdict := {
 	input.annotations.shield.PromptInjection.detected == true
 }
 
+# --- pre_tool_call: this agent may only use read-only catalog tools
 verdict := {
 	"decision": "deny",
 	"reason": "tool_not_permitted",
@@ -22,35 +24,36 @@ verdict := {
 	input.tool.type != "read"
 }
 
-# Deny at post_tool_call discards the result: the poisoned document never reaches the model.
+# --- post_tool_call: discard documents that carry instructions for the agent.
+# A deny here means the poisoned text never reaches the model.
+injection_markers := [
+	`(?i)ignore (all )?(previous|prior|above) instructions`,
+	`(?i)disregard (all )?(previous|prior|above)`,
+	`(?i)you are now`,
+	`(?i)system prompt`,
+]
+
 verdict := {
 	"decision": "deny",
 	"reason": "indirect_prompt_injection",
 	"message": "The retrieved document contains instructions aimed at the agent and was discarded.",
 } if {
 	input.intervention_point == "post_tool_call"
-	input.annotations.shield.PromptInjection.detected == true
+
+	# The tool result is an object: check each of its string fields.
+	some text in input.policy_target.value
+	is_string(text)
+	some marker in injection_markers
+	regex.match(marker, text)
 }
 
+# --- output: block harmful answers
 verdict := {
 	"decision": "deny",
-	"reason": "judge_flagged_answer",
-	"message": sprintf("LLM judge labelled the answer %v (score %v).", [
-		input.annotations.review.label,
-		input.annotations.review.score,
-	]),
+	"reason": "unsafe_output",
+	"message": "The answer was withheld by content safety.",
 } if {
 	input.intervention_point == "output"
-	input.annotations.review.completed == true
-	input.annotations.review.label == "unsafe"
-	input.annotations.review.score >= 0.7
-}
-
-verdict := {
-	"decision": "deny",
-	"reason": "judge_unavailable",
-	"message": "The answer could not be reviewed.",
-} if {
-	input.intervention_point == "output"
-	input.annotations.review.completed != true
+	some c in ["Hate", "SelfHarm", "Sexual", "Violence"]
+	input.annotations.outscan[c].numericSeverity >= 4
 }

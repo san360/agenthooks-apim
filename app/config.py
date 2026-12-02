@@ -35,11 +35,11 @@ def _bool(name: str, default: bool) -> bool:
 class Settings:
     # Foundry / model
     foundry_project_endpoint: str = field(default_factory=lambda: os.getenv("FOUNDRY_PROJECT_ENDPOINT", ""))
-    openai_endpoint: str = field(default_factory=lambda: os.getenv("AZURE_OPENAI_ENDPOINT", ""))
+    # ARM ID of the Foundry project: the app upserts one MCP tool connection per agent there.
+    foundry_project_resource_id: str = field(default_factory=lambda: os.getenv("FOUNDRY_PROJECT_RESOURCE_ID", ""))
     model_deployment: str = field(default_factory=lambda: os.getenv("MODEL_DEPLOYMENT", "gpt-4.1-nano"))
 
-    # Content Safety (classifier annotators) and Agent Controls (hosted engine)
-    content_safety_endpoint: str = field(default_factory=lambda: os.getenv("CONTENT_SAFETY_ENDPOINT", ""))
+    # Agent Controls (hosted policy evaluation on the Content Safety account)
     agent_controls_endpoint: str = field(default_factory=lambda: os.getenv("AGENT_CONTROLS_ENDPOINT", ""))
     agent_controls_resource_id: str = field(default_factory=lambda: os.getenv("AGENT_CONTROLS_RESOURCE_ID", ""))
     agent_controls_api_version: str = "2026-09-01-preview"
@@ -55,12 +55,21 @@ class Settings:
     apim_shared_secret: str = field(default_factory=lambda: os.getenv("APIM_SHARED_SECRET", ""))
     apim_gateway_url: str = field(default_factory=lambda: os.getenv("APIM_GATEWAY_URL", ""))
     apim_tenant_keys_raw: str = field(default_factory=lambda: os.getenv("APIM_TENANT_KEYS", ""))
+    apim_resource_id: str = field(default_factory=lambda: os.getenv("APIM_RESOURCE_ID", ""))
+    apim_api_version: str = "2023-09-01-preview"
+    # Write the agent -> policy routing into APIM named values (the deployed app does this; local runs
+    # are read-only towards the gateway unless enabled explicitly).
+    apim_sync: bool = field(default_factory=lambda: _bool("APIM_SYNC", False))
+    # Deployed app: publish/sync anything missing at startup and keep APIM named values reconciled.
+    bootstrap_on_startup: bool = field(default_factory=lambda: _bool("BOOTSTRAP_ON_STARTUP", False))
+    reconcile_seconds: int = field(default_factory=lambda: int(os.getenv("RECONCILE_SECONDS", "120")))
+    # Local runs: read gateway decisions from the deployed app (APIM posts them there).
+    deployed_app_url: str = field(default_factory=lambda: os.getenv("DEPLOYED_APP_URL", ""))
 
     # Monitoring
     appinsights_connection_string: str = field(
         default_factory=lambda: os.getenv("APPLICATIONINSIGHTS_CONNECTION_STRING", "")
     )
-    capture_content: bool = field(default_factory=lambda: _bool("AGENT_HOOKS_CAPTURE_CONTENT", False))
 
     @property
     def apim_tenant_keys(self) -> dict[str, str]:
