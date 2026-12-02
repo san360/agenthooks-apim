@@ -6,13 +6,15 @@ filters. Results are reduced to an allowlist of metadata fields: no message text
 host names, URLs or raw attributes leave this module, even when older records contain them.
 
 Correlation is reported only for links observed in the telemetry itself: a decision is
-"exact" when its parent is the APIM request that evaluated it, and a trace groups the APIM
-requests that share one W3C operation id. Nothing is inferred across separate traces.
-There is no fallback to the in-memory decision feed: failures are returned as errors.
+"exact" when it shares the W3C operation id with an APIM request AND its parent span id is that
+request's id; a trace groups the APIM requests that share one operation id. Nothing is inferred
+across separate traces. There is no fallback to the in-memory decision feed: failures are returned
+as errors.
 """
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from datetime import datetime, timezone
@@ -89,25 +91,46 @@ def _slug(v) -> str | None:
     return v if isinstance(v, str) and _SLUG.match(v) else None
 
 
+# Closed sets: a caller-influenced value is shown only if it is a known code; a slug-shaped value is not
+# enough (it could be a one-word secret). Keep in sync with the <trace> in infra/policies/moderate.xml.
+REASON_CODES = frozenset({
+    "contact_fields_masked", "content_not_cleared", "email_masked", "external_email_blocked",
+    "external_transfer_blocked", "indirect_prompt_injection", "prompt_injection", "refund_over_limit",
+    "tool_not_permitted", "transfer_over_limit", "unsafe_input", "unsafe_output",
+    "agent_controls_unavailable", "invalid_verdict", "not_governed",
+})
+_HTTP_REASON = re.compile(r"^agent_controls_http_[1-5][0-9]{2}$")
+TOOLS = frozenset({"lookup_order", "refund_order", "send_email", "fetch_document", "transfer_funds"})
+
+
 def _reason(v) -> str | None:
     if v in (None, ""):
         return None
-    return _slug(v) or "redacted"
+    return v if isinstance(v, str) and (v in REASON_CODES or _HTTP_REASON.match(v)) else "redacted"
+
+
+def _tool(v) -> str | None:
+    if v in (None, ""):
+        return None
+    return v if v in TOOLS else "other"
+
+
+def _finite(v) -> float | None:
+    try:
+        f = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return f if math.isfinite(f) else None
 
 
 def _num(v) -> float | None:
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return None
-    return round(f, 1) if f == f else None
+    f = _finite(v)
+    return None if f is None else round(f, 1)
 
 
 def _int(v) -> int | None:
-    try:
-        return int(float(v))
-    except (TypeError, ValueError):
-        return None
+    f = _finite(v)
+    return None if f is None else int(f)
 
 
 def _code(v) -> int | None:
@@ -135,7 +158,7 @@ def _decision_fields(r: dict) -> dict:
         "agent": _slug(r.get("agent")),
         "api": _slug(r.get("api")),
         "point": r.get("point") if r.get("point") in POINTS else None,
-        "tool": _slug(r.get("tool")),
+        "tool": _tool(r.get("tool")),
         "decision": r.get("decision") if r.get("decision") in DECISIONS else None,
         "reason": _reason(r.get("reason")),
         "policy": _slug(r.get("policy")),
@@ -148,7 +171,9 @@ def _decision_fields(r: dict) -> dict:
 
 def sanitize_row(r: dict) -> dict:
     out = _decision_fields(r)
-    linked = bool(r.get("req_id"))
+    # Exact only when the joined request shares BOTH the W3C operation id and the decision's parent span id.
+    op = _hex(r.get("operation_Id"), 32)
+    linked = bool(r.get("req_id")) and op is not None and r.get("req_op_id") == op
     out["correlation"] = "exact" if linked else "unlinked"
     out["gateway_request"] = {
         "api": _slug(r.get("req_api")),
@@ -165,11 +190,11 @@ def classify_target(target) -> str:
     raw = str(target or "").strip().lower()
     host = (urlparse(raw).hostname or "") if "//" in raw else raw.split("|")[0].split(":")[0].split("/")[0]
     known = {urlparse(settings.agent_controls_endpoint).hostname: "agent-controls",
-             urlparse(settings.foundry_project_endpoint).hostname: "foundry"}
+             urlparse(settings.foundry_project_endpoint).hostname: "foundry",
+             (settings.app_hostname or None): "control-plane-app"}
+    known.pop(None, None)
     if host and host in known:
         return known[host]
-    if host.endswith(".azurecontainerapps.io"):
-        return "control-plane-app"
     return "other"
 
 
@@ -196,7 +221,7 @@ def _decisions_kql(f: dict) -> str:
 {flt};
 let r = requests
 | where timestamp > ago({ago}) - 1h and cloud_RoleName startswith "apim-"
-| project req_id = id, operation_Id, req_api = tostring(customDimensions["API Name"]),
+| project req_id = id, req_op_id = operation_Id, req_api = tostring(customDimensions["API Name"]),
     req_op = tostring(customDimensions["Operation Name"]), req_code = resultCode, req_ms = duration;"""
 
 
@@ -204,16 +229,17 @@ def rows_kql(f: dict) -> str:
     return _decisions_kql(f) + f"""
 d
 | top {f["limit"] + 1} by timestamp desc
-| join kind=leftouter (r | project-away operation_Id) on $left.operation_ParentId == $right.req_id
-| join kind=leftouter (r | summarize trace_requests = count() by operation_Id) on operation_Id
+| join kind=leftouter (r) on $left.operation_Id == $right.req_op_id, $left.operation_ParentId == $right.req_id
+| join kind=leftouter (r | summarize trace_requests = count() by operation_Id = req_op_id) on operation_Id
 | project timestamp, operation_Id, point, decision, reason, tenant, agent, policy, version, latency_ms, tool, api,
-    request_id, req_id, req_api, req_op, req_code, req_ms, trace_requests
+    request_id, req_id, req_op_id, req_api, req_op, req_code, req_ms, trace_requests
 | order by timestamp desc"""
 
 
 def summary_kql(f: dict) -> str:
     return _decisions_kql(f) + """
-let x = d | join kind=leftouter (r | project req_id) on $left.operation_ParentId == $right.req_id;
+let x = d | join kind=leftouter (r | project req_id, req_op_id)
+    on $left.operation_Id == $right.req_op_id, $left.operation_ParentId == $right.req_id;
 union
   (x | summarize n = count(), linked = countif(isnotempty(req_id)), newest = max(timestamp) by point, decision
      | extend rec = "count"),
@@ -344,7 +370,8 @@ async def trace(op: str) -> dict:
     raw, partial = await run_query(trace_kql(op), "P30D")
     truncated = len(raw) > TRACE_LIMIT
     requests, calls, decisions = [], [], []
-    request_ids = {r.get("id") for r in raw if r.get("rec") == "gateway_request"}
+    # Link only to requests actually returned within the row limit.
+    request_ids = {r.get("id") for r in raw[:TRACE_LIMIT] if r.get("rec") == "gateway_request" and r.get("id")}
     for r in raw[:TRACE_LIMIT]:
         kind = r.get("rec")
         if kind == "gateway_request":

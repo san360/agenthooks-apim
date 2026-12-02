@@ -6,6 +6,7 @@ import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlparse
 
 
 def _load_dotenv(path: Path = Path(".env")) -> None:
@@ -29,6 +30,13 @@ _load_dotenv()
 def _bool(name: str, default: bool) -> bool:
     v = os.getenv(name)
     return default if v is None else v.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _app_hostname() -> str:
+    name, suffix = os.getenv("CONTAINER_APP_NAME", ""), os.getenv("CONTAINER_APP_ENV_DNS_SUFFIX", "")
+    if name and suffix:
+        return f"{name}.{suffix}".lower()
+    return (urlparse(os.getenv("DEPLOYED_APP_URL", "")).hostname or "").lower()
 
 
 @dataclass
@@ -72,6 +80,9 @@ class Settings:
     )
     # Application Insights application id, used to read durable Monitoring history (query API).
     appinsights_app_id: str = field(default_factory=lambda: os.getenv("APPLICATIONINSIGHTS_APP_ID", ""))
+    # This app's own ingress host (Container Apps injects the name and DNS suffix), so Monitoring can name
+    # APIM calls to it exactly instead of guessing from a shared domain suffix.
+    app_hostname: str = field(default_factory=lambda: _app_hostname())
 
     @property
     def apim_tenant_keys(self) -> dict[str, str]:

@@ -44,15 +44,25 @@ _mcp_inner, _mcp_guarded = build_mcp()
 _last_reconcile: dict = {}
 
 
+async def _reconcile_once() -> None:
+    """One reconcile pass. Exported logs carry counts and exception types only: error and result
+    strings may contain Azure response text, so they stay in the admin-protected routing view."""
+    try:
+        report = await apim_sync.reconcile(store)
+        _last_reconcile.clear()
+        _last_reconcile.update(report, at=time.time())
+        counts = {k: len(report.get(k) or []) for k in ("foundry", "published", "apim", "errors")}
+        if any(counts.values()):
+            log.info("reconcile: foundry=%d published=%d apim=%d errors=%d", *counts.values())
+    except Exception as exc:  # keep reconciling
+        _last_reconcile.clear()
+        _last_reconcile.update(foundry=[], published=[], apim=[], errors=[f"reconcile: {exc}"[:300]], at=time.time())
+        log.warning("reconcile failed: %s", type(exc).__name__)
+
+
 async def _reconcile_loop() -> None:
     while True:
-        try:
-            _last_reconcile.clear()
-            _last_reconcile.update(await apim_sync.reconcile(store), at=time.time())
-            if any(_last_reconcile[k] for k in ("foundry", "published", "apim", "errors")):
-                log.info("reconcile: %s", _last_reconcile)
-        except Exception as exc:  # keep reconciling
-            log.warning("reconcile failed: %s", exc)
+        await _reconcile_once()
         await asyncio.sleep(max(30, settings.reconcile_seconds))
 
 

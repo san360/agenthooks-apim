@@ -74,7 +74,8 @@ The fragment `infra/policies/moderate.xml` builds the Unified Moderate request:
 the response to `allow | deny | transform | error`, fails closed on any service error or
 inconsistent verdict, and treats `400 "does not govern requested source"` as `allow` with reason
 `not_governed`. Each decision is written as a metadata-only APIM `trace` (source `agent-controls`;
-no message text, non-slug reasons redacted), which the Monitoring tab reads from Application
+no message text; reasons outside the known reason codes become `redacted`, tools outside the
+catalog `other`), which the Monitoring tab reads from Application
 Insights, and posted one-way to the app's `/api/gateway/decisions` for the Playground feed.
 
 ### Agent ↔ policy mapping

@@ -79,8 +79,11 @@ The admin-protected read endpoints are
 
 - APIM writes one `trace` per gateway decision (source `agent-controls`) to Application Insights.
   The message is metadata-only decision JSON (point, decision, reason, tenant, agent, policy,
-  version, latency_ms, tool, request_id, api): the Agent Controls `message` text is removed and
-  a `reason` that is not a short slug is written as `redacted`. Enforcement responses are
+  version, latency_ms, tool, request_id, api): the Agent Controls `message` text is removed, a
+  `reason` outside the closed set of known demo reason codes (plus `agent_controls_http_<status>`)
+  is written as `redacted`, and a `tool` outside the tool catalog as `other`. The same closed sets
+  are applied again when the Monitoring tab reads history (`REASON_CODES` / `TOOLS` in
+  `app/monitoring_history.py`; a test keeps both lists in sync). Enforcement responses are
   unchanged. See [monitoring.kql](monitoring.kql).
 - The APIM diagnostic logs no client IP, no headers and no bodies, and masks the
   `subscription-key` query parameter. App Insights keeps IP masking on.
@@ -95,15 +98,25 @@ The admin-protected read endpoints are
   few minutes), `truncated`, `partial` (one query failed) and errors (`not_configured`,
   `forbidden`, `throttled`, `timeout`, `query_rejected`, `unavailable`). There is no fallback to
   the in-memory feed.
-- Correlation is shown as **exact** only when a decision's parent id equals an APIM request id
-  in the same operation; otherwise it is **unlinked**. Foundry and Content Safety do not export
-  spans here, and MCP calls Foundry makes without propagating `traceparent` start their own
-  operation, so a run's tool calls are not always in the same trace.
+- Correlation is shown as **exact** only when a decision and an APIM request share the same W3C
+  operation id **and** the decision's parent span id equals that request's id; otherwise it is
+  **unlinked**. A trace view never links to a request beyond its 200-item limit. Foundry and
+  Content Safety do not export spans here, and MCP calls Foundry makes without propagating
+  `traceparent` start their own operation, so a run's tool calls are not always in the same trace.
+  APIM calls are named `agent-controls`, `foundry` or `control-plane-app` only on an exact host
+  match with the configured endpoints and this app's own ingress host; anything else is `other`.
 - APIM still posts each decision (fire-and-forget) to the app's in-memory feed, which the
   Playground and `/api/stats` use. It resets on restart.
-- Records written before this change may contain message text or unmasked IPs. They are not
-  deleted or rewritten and age out with the workspace retention (30 days); the Monitoring tab does
-  not display those fields.
+- Records written before this change may contain message text, free-text reasons, arbitrary tool
+  names or unmasked IPs. They are **not deleted or rewritten**: they stay until the table retention
+  expires. As configured, the App Insights tables (`AppTraces`, `AppRequests`, `AppDependencies`,
+  `AppExceptions`) keep data for 90 days even though the workspace default is 30; container
+  console logs (`ContainerAppConsoleLogs_CL`) keep 30 days. Check the per-table setting before
+  relying on these numbers. The Monitoring tab does not display those fields.
+- App log records exported to Application Insights (`agenthooks` logger) carry counts, codes and
+  exception types only. Reconcile errors may include Azure response text, so they are shown only
+  through the admin-protected `GET /api/apim/routing`, not logged. Client GenAI content capture
+  is disabled, but that alone does not prove every automatically collected span is metadata-only.
 - Foundry project-wide tracing and Content Safety diagnostic settings stay off because their
   content capture cannot yet be guaranteed metadata-only. The app sets
   `AZURE_TRACING_GEN_AI_CONTENT_RECORDING_ENABLED=false` and

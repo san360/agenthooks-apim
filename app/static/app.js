@@ -449,22 +449,31 @@ function renderTimeline(agentDecisions, toolDecisions) {
 
 // ------------------------------------------------------------------ monitoring
 let monTimer = null;
+// Sequence numbers: a slower, older response must never overwrite a newer filter or trace selection.
+let monSeq = 0; let traceSeq = 0;
+const closeTrace = () => { traceSeq++; $("#monTracePanel").hidden = true; $("#monTrace").innerHTML = ""; };
 $("#monRefresh").addEventListener("click", loadMonitor);
-["#monWindow", "#monTenant", "#monAgent", "#monPoint", "#monDecision"].forEach((s) => $(s).addEventListener("change", loadMonitor));
+["#monWindow", "#monTenant", "#monAgent", "#monPoint", "#monDecision"].forEach((s) => $(s).addEventListener("change", () => {
+  closeTrace(); loadMonitor();
+}));
 $("#monAuto").addEventListener("change", (e) => {
   clearInterval(monTimer); if (e.target.checked) monTimer = setInterval(loadMonitor, 60000);
 });
-$("#monTraceClose").addEventListener("click", () => { $("#monTracePanel").hidden = true; });
+$("#monTraceClose").addEventListener("click", closeTrace);
 $("#decisionsTable").addEventListener("click", (e) => {
   const b = e.target.closest("button[data-op]"); if (b) loadTrace(b.dataset.op);
 });
 
 // History endpoints return structured errors ({status:"error", error:{code,message}}); keep them for the banners.
+// Network failures (offline, aborted, DNS) become an explicit error too, never an unhandled rejection.
 async function monApi(path) {
   const headers = {}; if (key()) headers["x-admin-key"] = key();
-  const r = await fetch(path, { headers });
+  let r;
+  try { r = await fetch(path, { headers }); } catch {
+    return { status: "error", error: { code: "network", message: "The app could not be reached" } };
+  }
   let data = null; try { data = await r.json(); } catch { /* non-JSON */ }
-  if (r.ok) return data;
+  if (r.ok && data) return data;
   if (data && data.error) return { status: "error", error: data.error };
   const d = data && data.detail !== undefined ? data.detail : `HTTP ${r.status}`;
   return { status: "error", error: { code: `http_${r.status}`, message: typeof d === "string" ? d : JSON.stringify(d) } };
@@ -477,9 +486,9 @@ function bars(by) {
   if (!rows.length) return `<div class="muted small">No decisions in this window.</div>`;
   return rows.map(([k, v]) => {
     const tot = Object.values(v).reduce((a, b) => a + b, 0) || 1;
-    const seg = (n, c) => (n ? `<span class="${c}" style="width:${(100 * n) / tot}%"></span>` : "");
-    return `<div class="barrow"><div class="mono">${esc(k)}</div><div class="bar">${seg(v.allow, "a")}${seg(v.transform, "t")}${seg(v.deny, "d")}${seg(v.error, "d")}</div>
-      <div class="n">${v.allow || 0} allow · ${v.transform || 0} xf · ${(v.deny || 0) + (v.error || 0)} deny</div></div>`;
+    const seg = (n, c, label) => (n ? `<span class="${c}" title="${n} ${label}" style="width:${(100 * n) / tot}%"></span>` : "");
+    return `<div class="barrow"><div class="mono">${esc(k)}</div><div class="bar">${seg(v.allow, "a", "allow")}${seg(v.transform, "t", "transform")}${seg(v.deny, "d", "deny")}${seg(v.error, "e", "error")}</div>
+      <div class="n">${v.allow || 0} allow · ${v.transform || 0} xf · ${v.deny || 0} deny · ${v.error || 0} error</div></div>`;
   }).join("");
 }
 
@@ -493,7 +502,9 @@ async function loadMonitor() {
     if ($(s).value) p.set(k, $(s).value);
   }
   $("#monSource").textContent = "Source: Application Insights · querying…";
+  const seq = ++monSeq;
   const res = await monApi(`/api/monitoring/history?${p}`);
+  if (seq !== monSeq) return; // a newer query was started; drop this response
   if (!res || res.status === "error") {
     const err = (res && res.error) || { code: "unknown", message: "No response" };
     $("#monSource").textContent = "Source: Application Insights · no data";
@@ -518,7 +529,7 @@ async function loadMonitor() {
     $("#statCards").innerHTML = card("Decisions", s.total) + card("Allowed", n("allow"), "d-allow") +
       card("Transformed", n("transform"), "d-transform") + card("Denied", n("deny"), "d-deny") +
       card("Errors (fail closed)", n("error"), "d-deny") +
-      card("Correlated (exact)", `${s.linked} / ${s.total}`, "", "Decisions whose parent span is the APIM request that evaluated them.") +
+      card("Correlated (exact)", `${s.linked} / ${s.total}`, "", "Decisions that share the operation id with an APIM request and whose parent span is that request.") +
       card("Policy latency p50/p95 ms", lat || "–", "small");
     $("#byPoint").innerHTML = bars(s.by_point);
   } else {
@@ -543,7 +554,9 @@ async function loadMonitor() {
 
 async function loadTrace(op) {
   $("#monTracePanel").hidden = false; $("#monTraceId").textContent = op; $("#monTrace").innerHTML = `<div class="muted small">Loading…</div>`;
+  const seq = ++traceSeq;
   const t = await monApi(`/api/monitoring/trace/${encodeURIComponent(op)}`);
+  if (seq !== traceSeq) return; // another trace was selected, or the panel was closed
   if (!t || t.status === "error") {
     const err = (t && t.error) || { code: "unknown", message: "No response" };
     $("#monTrace").innerHTML = banner("err", `${err.message} (${err.code})`); return;
