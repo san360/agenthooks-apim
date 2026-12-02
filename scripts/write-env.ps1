@@ -25,5 +25,13 @@ if ($values['APIM_NAME'] -and $values['AZURE_RESOURCE_GROUP']) {
     }
     if ($tenantKeys.Count) { $out += "APIM_TENANT_KEYS=$($tenantKeys | ConvertTo-Json -Compress)" }
 }
+# Reuse the deployed app's admin key so the local UI and scripts use the same x-admin-key.
+if ($values['AZURE_RESOURCE_GROUP']) {
+    $app = az containerapp list -g $values['AZURE_RESOURCE_GROUP'] --query "[?tags.\`"azd-service-name\`"=='web'].name | [0]" -o tsv 2>$null
+    if ($app) {
+        $adminKey = az containerapp secret list -g $values['AZURE_RESOURCE_GROUP'] -n $app --show-values --query "[?name=='admin-key'].value | [0]" -o tsv 2>$null
+        if ($adminKey) { $out += "APP_ADMIN_KEY=$adminKey" }
+    }
+}
 $out | Set-Content -Encoding utf8NoBOM .env
 Write-Host "Wrote .env with $($out.Count - 1) settings."

@@ -89,8 +89,10 @@ python -m venv .venv
 Visit `http://127.0.0.1:8000`. Azure CLI credentials must have the data-plane and policy
 publishing roles assigned by the infrastructure. Local runs still call Azure for
 models, content classification, prompt-attack detection and PII recognition.
-The generated local `.env` leaves `APP_ADMIN_KEY` empty: bind to loopback only, or
-set a key before exposing it beyond your machine.
+`write-env.ps1` also copies the deployed app's `admin-key` secret into
+`APP_ADMIN_KEY` in the gitignored `.env`, so the local UI uses the same key. If the
+secret cannot be read, the key is left unset: bind to loopback only, or set a key
+before exposing the app beyond your machine.
 
 ## Demo walkthrough
 
