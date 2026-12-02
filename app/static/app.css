@@ -87,3 +87,11 @@ pre.result { background: var(--bg); border: 1px solid var(--line); border-radius
   border-radius: 6px; max-width: 480px; font-size: 13px; box-shadow: 0 6px 18px #0008; white-space: pre-wrap; }
 #toast div.err { border-left-color: var(--deny); }
 .tenant { background: var(--panel2); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; }
+
+/* in-app help */
+.help summary { cursor: pointer; font-weight: 600; font-size: 14px; }
+.help p { margin: 6px 0; color: var(--text); font-size: 13px; }
+.help h3 { margin: 0 0 4px; font-size: 13px; color: var(--accent); }
+.help-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px 20px; margin-top: 12px; }
+.hint { color: var(--muted); font-size: 11.5px; line-height: 1.35; }
+th[title] { cursor: help; text-decoration: underline dotted var(--muted); text-underline-offset: 3px; }

@@ -94,6 +94,19 @@ models, content classification, prompt-attack detection and PII recognition.
 secret cannot be read, the key is left unset: bind to loopback only, or set a key
 before exposing the app beyond your machine.
 
+## Concepts
+
+| Term | Meaning |
+| --- | --- |
+| **Tenant** | One customer organisation sharing the platform (fictitious Contoso Retail, Fabrikam Finance). Owns its agents and policies and maps to its own APIM product and subscription key; APIM sets `x-tenant-id` from the key, so a tenant cannot call another tenant's agents. Adding a tenant in the UI creates app state only, not APIM resources. |
+| **Agent** | Instructions, model and tools. Each agent has its own policy. |
+| **Policy / version** | ACS manifest (`policy.json`: which points are on, what they inspect) plus Rego rules. Every save is a version; one is active. Publish pushes a version to Azure Agent Controls. |
+| **Engine** — *who checks the rules* | `local`: this app evaluates the Rego, calling real Azure safety services. `hosted`: Azure Agent Controls evaluates `input`, `output`, `pre_tool_call`, `post_tool_call` (active version must be published); the other four points are checked locally. `hybrid`: both check those four points and the stricter verdict wins. |
+| **Run mode** — *who drives the conversation* | `host-loop`: this app calls the model step by step. `foundry-agent`: the agent runs in Foundry (sync it first). Tools always execute in this app, so all eight hooks fire in both modes. |
+| **Engine vs run mode** | Independent: any engine works with any run mode. In the Playground, *agent default* uses the run mode saved on the agent; the other choices override it for one run. |
+
+The Overview tab shows the same explanations, and column headers have tooltips.
+
 ## Demo walkthrough
 
 1. **Overview:** inspect the eight-point policy coverage for each seeded agent.

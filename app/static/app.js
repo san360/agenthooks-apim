@@ -149,8 +149,17 @@ function renderPoints() {
 async function loadCoverage() {
   const rows = await api("/api/coverage").catch((e) => { toast(e.message, true); return []; });
   const pts = state.config.points.map((p) => p.id);
-  $("#coverage").innerHTML = `<tr><th>Tenant</th><th>Agent</th><th>Ver</th><th>Engine</th><th>Run mode</th>
-    ${pts.map((p) => `<th class="c mono">${p.replace(/_/g, "_<wbr>")}</th>`).join("")}<th class="c">Bound</th><th>Hosted</th><th>Foundry</th></tr>` +
+  const th = (label, tip, cls = "") => `<th class="${cls}" title="${esc(tip)}">${label}</th>`;
+  const pointTip = Object.fromEntries(state.config.points.map((p) => [p.id, `${p.description} ✓ = the active policy has a rule here; ◎ = it uses Azure classifiers; – = no rule (allowed).`]));
+  $("#coverage").innerHTML = `<tr>${th("Tenant", "Customer organisation that owns the agent (own APIM product and key).")}
+    ${th("Agent", "The AI assistant; each agent has its own policy.")}
+    ${th("Ver", "Active policy version. Older versions remain for rollback.")}
+    ${th("Engine", "Who checks the rules: local (this app), hosted (Azure Agent Controls for input/output/tool points), hybrid (both, stricter wins).")}
+    ${th("Run mode", "Who drives the conversation: host-loop (this app calls the model) or foundry-agent (agent runs in Foundry). Independent of the engine.")}
+    ${pts.map((p) => th(p.replace(/_/g, "_<wbr>"), pointTip[p], "c mono")).join("")}
+    ${th("Bound", "How many of the 8 points have a rule in the active policy.", "c")}
+    ${th("Hosted", "published = the active version exists in Azure Agent Controls (needed for hosted/hybrid); local = not published.")}
+    ${th("Foundry", "synced = the agent also exists as a Foundry agent (needed for foundry-agent run mode).")}</tr>` +
     rows.map((r) => {
       const bound = pts.filter((p) => r.points[p].bound).length;
       return `<tr><td>${esc(r.tenant)}</td><td><b>${esc(r.agent)}</b></td><td>v${r.version ?? "-"}</td><td>${r.engine}</td><td>${r.run_mode}</td>
