@@ -341,3 +341,25 @@ def test_only_explicit_activation_updates_agent_mapping(client, monkeypatch, api
         assert events == ["publish", "apim"]
     finally:
         store.state = before
+
+
+def test_monitoring_history_requires_admin_and_valid_filters(client):
+    assert client.get("/api/monitoring/history").status_code == 401
+    h = {"x-admin-key": "admin"}
+    assert client.get("/api/monitoring/history?window=90d", headers=h).status_code == 400
+    assert client.get('/api/monitoring/history?tenant=x"or', headers=h).status_code == 400
+    assert client.get("/api/monitoring/trace/not-a-trace-id", headers=h).status_code == 400
+
+
+def test_monitoring_history_never_falls_back_to_memory_feed(client, monkeypatch):
+    from app import gateway_feed
+
+    monkeypatch.setattr(settings, "appinsights_app_id", "")
+    gateway_feed.add([{"tenant": "contoso-retail", "agent": "support-agent", "point": "input", "decision": "allow"}])
+    h = {"x-admin-key": "admin"}
+    r = client.get("/api/monitoring/history", headers=h)
+    assert r.status_code == 503
+    assert r.json() == {"status": "error", "source": "application_insights",
+                        "error": {"code": "not_configured", "message": r.json()["error"]["message"]}}
+    assert client.get("/api/monitoring/trace/" + "0" * 32, headers=h).status_code == 503
+    assert client.get("/api/config").json()["appinsights_history"] is False

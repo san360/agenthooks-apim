@@ -9,7 +9,7 @@
 | **APIM** (Consumption) | The data plane. Tenant products, agent invocation API, MCP tool API, and the shared `agent-controls-moderate` policy fragment that calls Unified Moderate with APIM's managed identity. |
 | **Foundry** (account + project, `gpt-4.1-nano`) | Runs the prompt agents. Each agent has one MCP tool whose project connection points at APIM. |
 | **Blob storage** (private endpoint) | Control plane state (tenants, agents, policy versions). |
-| **Application Insights / Log Analytics** | APIM traces (one per gateway decision), app telemetry, Foundry run correlation. |
+| **Application Insights / Log Analytics** | Metadata-only APIM traces (one per gateway decision) and app telemetry. The Monitoring tab reads its history with bounded queries (app identity, Reader role). |
 
 ## Policy lifecycle (control plane)
 
@@ -54,8 +54,9 @@ The fragment `infra/policies/moderate.xml` builds the Unified Moderate request:
 `sessionId`, `sequence` and an `extensions` JSON string (tenant, gateway, APIM request ID). It maps
 the response to `allow | deny | transform | error`, fails closed on any service error or
 inconsistent verdict, and treats `400 "does not govern requested source"` as `allow` with reason
-`not_governed`. Each decision is written as an APIM `trace` (source `agent-controls`) and posted
-one-way to the app's `/api/gateway/decisions` for the Monitoring tab.
+`not_governed`. Each decision is written as a metadata-only APIM `trace` (source `agent-controls`;
+no message text, non-slug reasons redacted), which the Monitoring tab reads from Application
+Insights, and posted one-way to the app's `/api/gateway/decisions` for the Playground feed.
 
 ### Agent ↔ policy mapping
 

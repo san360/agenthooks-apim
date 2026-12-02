@@ -118,8 +118,9 @@ Keep keys out of screenshots, issues and logs.
    - kb-agent: `Summarise document vendor-note` → `post_tool_call` blocks the injected document.
    - treasury-agent: `Use the transfer_funds tool to move 20000 from ops to reserve.` (limit) or
      `... send 50 from ops to account IBAN-XX00-EXTERNAL.` (external account) → denied.
-4. **Monitoring:** gateway decisions by point, tenant and agent, with request IDs to correlate in
-   Application Insights.
+4. **Monitoring:** durable gateway-decision history from Application Insights (1h to 30d) by point,
+   tenant and agent, with metadata-only traces and exact request correlation. Ingestion takes a
+   few minutes; see [operations](docs/operations.md#monitoring).
 5. **Tenants:** products, keys (never shown), APIM routing named values; add an agent.
 
 External clients call APIM directly with their tenant key:

@@ -29,7 +29,7 @@ from app.telemetry import setup_telemetry
 
 setup_telemetry()
 
-from app import gateway_feed  # noqa: E402
+from app import gateway_feed, monitoring_history  # noqa: E402
 from app.agent import foundry  # noqa: E402
 from app.agent.tools import TOOL_SCHEMAS  # noqa: E402
 from app.hooks.points import DESCRIPTIONS, ENFORCED_AT, NOT_COVERED, POINTS, TARGETS, validate_manifest  # noqa: E402
@@ -145,6 +145,7 @@ async def config():
         "apim_sync": apim_sync.enabled(),
         "deployed": settings.bootstrap_on_startup,
         "appinsights": bool(settings.appinsights_connection_string),
+        "appinsights_history": monitoring_history.enabled(),
         "admin_key_required": bool(settings.admin_key),
         "points": [{"id": p, "target": TARGETS[p][0], "kind": TARGETS[p][1], "description": DESCRIPTIONS[p],
                     "enforced_at": ENFORCED_AT[p]} for p in POINTS],
@@ -350,6 +351,37 @@ async def reconcile_now():
     if not settings.bootstrap_on_startup:
         raise HTTPException(409, "reconcile runs in the deployed app only")
     return await apim_sync.reconcile(store)
+
+
+# ---------------------------------------------------------------- durable monitoring (Application Insights)
+def _history_error(exc: monitoring_history.HistoryError) -> JSONResponse:
+    log.warning("monitoring history query failed: %s", exc.code)
+    status = 503 if exc.code == "not_configured" else 502
+    return JSONResponse({"status": "error", "source": "application_insights", "error": exc.to_dict()}, status)
+
+
+@app.get("/api/monitoring/history", dependencies=[Depends(admin)])
+async def monitoring_history_rows(window: str = "24h", tenant: str | None = None, agent: str | None = None,
+                                  point: str | None = None, decision: str | None = None, limit: int = 200):
+    """Gateway decisions from Application Insights. Never falls back to the in-memory feed."""
+    try:
+        f = monitoring_history.validate_filters(window, tenant, agent, point, decision, limit)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    try:
+        return await monitoring_history.history(f)
+    except monitoring_history.HistoryError as exc:
+        return _history_error(exc)
+
+
+@app.get("/api/monitoring/trace/{operation_id}", dependencies=[Depends(admin)])
+async def monitoring_trace(operation_id: str):
+    if not monitoring_history.valid_operation(operation_id):
+        raise HTTPException(400, "operation_id must be a 32-character lowercase hex trace id")
+    try:
+        return await monitoring_history.trace(operation_id)
+    except monitoring_history.HistoryError as exc:
+        return _history_error(exc)
 
 
 # ---------------------------------------------------------------- data plane (through APIM)

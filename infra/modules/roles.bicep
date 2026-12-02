@@ -8,6 +8,7 @@ param aiServicesName string
 param contentSafetyName string
 param storageName string
 param registryName string
+param appInsightsName string
 
 var r = {
   cogUser: 'a97b65f3-24c7-4388-baec-2e87135dc908'
@@ -16,6 +17,7 @@ var r = {
   blobContributor: 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
   acrPull: '7f951dda-4ed3-4680-a7ca-43fe172d538d'
   apimContributor: '312a565d-c81f-4fd8-895a-4e21e48d571c'
+  reader: 'acdd72a7-3374-422d-9f1c-ff6f4be3bbd2'
 }
 
 resource foundry 'Microsoft.CognitiveServices/accounts@2025-06-01' existing = { name: aiServicesName }
@@ -23,6 +25,7 @@ resource contentSafety 'Microsoft.CognitiveServices/accounts@2025-06-01' existin
 resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' existing = { name: storageName }
 resource registry 'Microsoft.ContainerRegistry/registries@2023-07-01' existing = { name: registryName }
 resource apim 'Microsoft.ApiManagement/service@2023-09-01-preview' existing = { name: apimName }
+resource appInsights 'Microsoft.Insights/components@2020-02-02' existing = { name: appInsightsName }
 
 // Principals that run the control plane app: the container app identity, and the developer for local runs.
 var runners = concat(
@@ -84,6 +87,17 @@ resource appApimAssign 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
     principalId: appPrincipalId
     principalType: 'ServicePrincipal'
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', r.apimContributor)
+  }
+}
+
+// The Monitoring tab reads decision history from Application Insights (query API, read only).
+resource appAppiAssign 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: appInsights
+  name: guid(appInsights.id, appPrincipalId, r.reader)
+  properties: {
+    principalId: appPrincipalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', r.reader)
   }
 }
 

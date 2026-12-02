@@ -66,13 +66,37 @@ The admin-protected read endpoints are
 
 ## Monitoring
 
-- APIM writes one `trace` per gateway decision (source `agent-controls`) to Application Insights;
-  the message is the decision JSON (point, decision, reason, tenant, agent, policy, version,
-  latency_ms, tool, request_id, api). `operation_Id` correlates it with the APIM request and the
-  Foundry run. See [monitoring.kql](monitoring.kql).
-- APIM also posts each decision (fire-and-forget) to the app, which keeps the most recent ones in
-  memory for the Monitoring tab. That list resets on restart; App Insights is the durable record
-  (ingestion takes a few minutes).
+- APIM writes one `trace` per gateway decision (source `agent-controls`) to Application Insights.
+  The message is metadata-only decision JSON (point, decision, reason, tenant, agent, policy,
+  version, latency_ms, tool, request_id, api): the Agent Controls `message` text is removed and
+  a `reason` that is not a short slug is written as `redacted`. Enforcement responses are
+  unchanged. See [monitoring.kql](monitoring.kql).
+- The APIM diagnostic logs no client IP, no headers and no bodies, and masks the
+  `subscription-key` query parameter. App Insights keeps IP masking on.
+- **Monitoring tab = Application Insights history.** The app runs fixed, bounded KQL queries
+  (window 1h / 24h / 7d / 30d, allowlisted filters, at most 500 rows) through the App Insights
+  query API with its managed identity. It needs `APPLICATIONINSIGHTS_APP_ID` and the **Reader**
+  role on the App Insights component (granted to the app identity by `infra/modules/roles.bicep`;
+  a local run needs the developer to have Reader too). The admin-protected endpoints are
+  `GET /api/monitoring/history` and `GET /api/monitoring/trace/{operation_id}`; they return only
+  allowlisted fields, never message text, hosts or IPs.
+- States are explicit: `empty`, `stale` (newest record older than 15 minutes; ingestion takes a
+  few minutes), `truncated`, `partial` (one query failed) and errors (`not_configured`,
+  `forbidden`, `throttled`, `timeout`, `query_rejected`, `unavailable`). There is no fallback to
+  the in-memory feed.
+- Correlation is shown as **exact** only when a decision's parent id equals an APIM request id
+  in the same operation; otherwise it is **unlinked**. Foundry and Content Safety do not export
+  spans here, and MCP calls Foundry makes without propagating `traceparent` start their own
+  operation, so a run's tool calls are not always in the same trace.
+- APIM still posts each decision (fire-and-forget) to the app's in-memory feed, which the
+  Playground and `/api/stats` use. It resets on restart.
+- Records written before this change may contain message text or unmasked IPs. They are not
+  deleted or rewritten and age out with the workspace retention (30 days); the Monitoring tab does
+  not display those fields.
+- Foundry project-wide tracing and Content Safety diagnostic settings stay off because their
+  content capture cannot yet be guaranteed metadata-only. The app sets
+  `AZURE_TRACING_GEN_AI_CONTENT_RECORDING_ENABLED=false` and
+  `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=false`.
 - Suggested alerts: `error` decisions (Agent Controls unavailable), deny-rate spikes per tenant,
   p95 `latency_ms`, publish failures in app logs.
 

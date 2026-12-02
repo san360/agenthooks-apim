@@ -1,7 +1,9 @@
 // Agent Controls demo: Application Insights queries (logs from APIM, the data plane).
 // APIM writes one trace per gateway decision with source "agent-controls"; the message is JSON:
-// {point, decision, reason, message, tenant, agent, policy, version, latency_ms, tool, request_id, api, transformed}
-// operation_Id correlates the decision with the APIM request, the app and the Foundry run.
+// {point, decision, reason, tenant, agent, policy, version, latency_ms, tool, request_id, api, transformed}
+// New records carry no message text and redact non-slug reasons; older records may still have a
+// "message" field (not deleted, ages out with retention). operation_Id + operation_ParentId link a
+// decision to its APIM request; the Monitoring tab runs equivalent bounded queries.
 
 // 1. Gateway decisions, newest first
 let decisions = traces
@@ -46,7 +48,7 @@ decisions
 // let op = "<operation_Id from query 1>";
 // union requests, dependencies, traces
 // | where operation_Id == op
-// | project timestamp, itemType, name, resultCode, duration, message, cloud_RoleName
+// | project timestamp, itemType, name, resultCode, duration, cloud_RoleName
 // | order by timestamp asc
 
 // 9. APIM requests per tenant product and status

@@ -107,3 +107,10 @@ td.actions { white-space: nowrap; }
 .tenant h3 { margin: 0 0 4px; font-size: 14px; }
 .pill.d-error, .timeline li.d-error { color: var(--deny); }
 .timeline li.d-error { border-color: var(--deny); }
+
+/* durable monitoring */
+.mon-banner { padding: 7px 12px; border-radius: 8px; margin-bottom: 8px; font-size: 13px; border: 1px solid var(--line); }
+.mon-banner.warn { background: #3a2c0b; color: #f0d58a; } .mon-banner.err { background: #3d1516; color: #f3b3b3; }
+.mon-banner.info { background: var(--panel2); color: var(--muted); }
+#monSource { margin: 0 0 8px; }
+.mon-trace { list-style: none; padding: 0; margin: 0; font-size: 12.5px; } .mon-trace li { padding: 4px 0; border-bottom: 1px solid var(--line); }

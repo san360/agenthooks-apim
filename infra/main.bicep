@@ -107,6 +107,7 @@ module roles 'modules/roles.bicep' = {
     contentSafetyName: ai.outputs.contentSafetyName
     storageName: core.outputs.storageName
     registryName: core.outputs.registryName
+    appInsightsName: monitoring.outputs.appInsightsName
   }
 }
 
@@ -138,7 +139,11 @@ module app 'modules/app.bicep' = {
       APIM_SYNC: 'true'
       BOOTSTRAP_ON_STARTUP: 'true'
       APPLICATIONINSIGHTS_CONNECTION_STRING: monitoring.outputs.appInsightsConnectionString
+      APPLICATIONINSIGHTS_APP_ID: monitoring.outputs.appInsightsAppId
       OTEL_SERVICE_NAME: 'agenthooks-web'
+      // Metadata-only telemetry: never record prompts, responses or tool arguments in GenAI spans.
+      AZURE_TRACING_GEN_AI_CONTENT_RECORDING_ENABLED: 'false'
+      OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: 'false'
     }
   }
 }
@@ -157,4 +162,5 @@ output APIM_NAME string = apim.outputs.name
 output APIM_RESOURCE_ID string = apim.outputs.id
 output APPLICATIONINSIGHTS_CONNECTION_STRING string = monitoring.outputs.appInsightsConnectionString
 output APPLICATIONINSIGHTS_NAME string = monitoring.outputs.appInsightsName
+output APPLICATIONINSIGHTS_APP_ID string = monitoring.outputs.appInsightsAppId
 output LOG_ANALYTICS_WORKSPACE_ID string = monitoring.outputs.logAnalyticsCustomerId

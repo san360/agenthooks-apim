@@ -2,6 +2,7 @@ const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const fmtTime = (ts) => new Date(ts * 1000).toLocaleTimeString();
+const fmtIso = (iso) => (iso ? new Date(iso).toLocaleString() : "–");
 
 const state = { config: null, tenants: [], templates: [], draft: null, file: "policy.json", agentKey: null, lastResponse: {} };
 
@@ -110,6 +111,8 @@ function fillSelectors() {
   keep($("#newAgentTemplate"), $("#polTemplate").innerHTML);
   keep($("#newAgentTenant"), state.tenants.map((t) => `<option value="${t.id}">${esc(t.name)}</option>`).join(""));
   keep($("#monTenant"), `<option value="">all tenants</option>` + state.tenants.map((t) => `<option value="${t.id}">${esc(t.name)}</option>`).join(""));
+  const agentIds = [...new Set(state.tenants.flatMap((t) => t.agents.map((a) => a.id)))].sort();
+  keep($("#monAgent"), `<option value="">all agents</option>` + agentIds.map((a) => `<option value="${esc(a)}">${esc(a)}</option>`).join(""));
   keep($("#monPoint"), `<option value="">all points</option>` + state.config.points.map((p) => `<option>${p.id}</option>`).join(""));
   const checks = (name) => Object.entries(state.config.tools).map(([t, d]) => `<label title="${esc(d)}"><input type="checkbox" name="${name}" value="${t}">${t}</label>`).join("");
   $("#toolChecks").innerHTML = checks("tools"); $("#newAgentTools").innerHTML = checks("tools");
@@ -400,14 +403,31 @@ function renderTimeline(agentDecisions, toolDecisions) {
 // ------------------------------------------------------------------ monitoring
 let monTimer = null;
 $("#monRefresh").addEventListener("click", loadMonitor);
-["#monTenant", "#monPoint", "#monDecision"].forEach((s) => $(s).addEventListener("change", loadMonitor));
+["#monWindow", "#monTenant", "#monAgent", "#monPoint", "#monDecision"].forEach((s) => $(s).addEventListener("change", loadMonitor));
 $("#monAuto").addEventListener("change", (e) => {
-  clearInterval(monTimer); if (e.target.checked) monTimer = setInterval(loadMonitor, 5000);
+  clearInterval(monTimer); if (e.target.checked) monTimer = setInterval(loadMonitor, 60000);
 });
+$("#monTraceClose").addEventListener("click", () => { $("#monTracePanel").hidden = true; });
+$("#decisionsTable").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-op]"); if (b) loadTrace(b.dataset.op);
+});
+
+// History endpoints return structured errors ({status:"error", error:{code,message}}); keep them for the banners.
+async function monApi(path) {
+  const headers = {}; if (key()) headers["x-admin-key"] = key();
+  const r = await fetch(path, { headers });
+  let data = null; try { data = await r.json(); } catch { /* non-JSON */ }
+  if (r.ok) return data;
+  if (data && data.error) return { status: "error", error: data.error };
+  const d = data && data.detail !== undefined ? data.detail : `HTTP ${r.status}`;
+  return { status: "error", error: { code: `http_${r.status}`, message: typeof d === "string" ? d : JSON.stringify(d) } };
+}
+
+const banner = (cls, text) => `<div class="mon-banner ${cls}">${esc(text)}</div>`;
 
 function bars(by) {
   const rows = Object.entries(by);
-  if (!rows.length) return `<div class="muted small">No decisions yet. Send a few calls from the Playground.</div>`;
+  if (!rows.length) return `<div class="muted small">No decisions in this window.</div>`;
   return rows.map(([k, v]) => {
     const tot = Object.values(v).reduce((a, b) => a + b, 0) || 1;
     const seg = (n, c) => (n ? `<span class="${c}" style="width:${(100 * n) / tot}%"></span>` : "");
@@ -416,28 +436,81 @@ function bars(by) {
   }).join("");
 }
 
+function clearMonitor() {
+  $("#statCards").innerHTML = ""; $("#byPoint").innerHTML = ""; $("#decisionsTable").innerHTML = "";
+}
+
 async function loadMonitor() {
-  const tenant = $("#monTenant").value; const point = $("#monPoint").value; const dec = $("#monDecision").value;
-  let rows;
-  try { rows = await api(`/api/gateway/decisions?limit=500${tenant ? `&tenant=${tenant}` : ""}`); } catch (e) { toast(e.message, true); return; }
-  rows = rows.filter((r) => (!point || r.point === point) && (!dec || r.decision === dec));
-  const count = (d) => rows.filter((r) => r.decision === d).length;
-  const lat = rows.map((r) => r.latency_ms).filter((x) => typeof x === "number").sort((a, b) => a - b);
-  const card = (k, v, c = "") => `<div class="card"><div class="k">${k}</div><div class="v ${c}">${v}</div></div>`;
-  $("#statCards").innerHTML = card("Decisions", rows.length) + card("Allowed", count("allow"), "d-allow") +
-    card("Transformed", count("transform"), "d-transform") + card("Denied", count("deny"), "d-deny") +
-    card("Errors (fail closed)", count("error"), "d-deny") + card("p50 policy latency", lat.length ? `${lat[Math.floor(lat.length / 2)]} ms` : "–");
-  const by = {};
-  rows.forEach((r) => { by[r.point] ??= {}; by[r.point][r.decision] = (by[r.point][r.decision] || 0) + 1; });
-  $("#byPoint").innerHTML = bars(by);
+  const p = new URLSearchParams({ window: $("#monWindow").value, limit: "200" });
+  for (const [k, s] of [["tenant", "#monTenant"], ["agent", "#monAgent"], ["point", "#monPoint"], ["decision", "#monDecision"]]) {
+    if ($(s).value) p.set(k, $(s).value);
+  }
+  $("#monSource").textContent = "Source: Application Insights · querying…";
+  const res = await monApi(`/api/monitoring/history?${p}`);
+  if (!res || res.status === "error") {
+    const err = (res && res.error) || { code: "unknown", message: "No response" };
+    $("#monSource").textContent = "Source: Application Insights · no data";
+    $("#monBanners").innerHTML = banner(err.code === "not_configured" ? "warn" : "err",
+      `${err.message} (${err.code}). The Monitoring tab does not fall back to the in-memory feed.`);
+    clearMonitor(); return;
+  }
+  const s = res.summary; const rows = res.rows;
+  $("#monSource").textContent = `Source: Application Insights · queried ${fmtIso(res.queried_at)} · newest record ${res.newest ? fmtIso(res.newest) : "–"}` +
+    (rows ? ` · ${rows.length} rows (limit ${res.filters.limit})` : "");
+  const b = [];
+  if (res.status === "empty") b.push(banner("info", "No decisions recorded in this window. Telemetry can take a few minutes to arrive."));
+  if (res.stale) b.push(banner("warn", "The newest record is older than 15 minutes: no recent traffic, or ingestion is delayed."));
+  if (res.truncated) b.push(banner("info", `Showing the newest ${res.filters.limit} decisions; totals above cover the whole window.`));
+  for (const e of res.errors || []) b.push(banner("warn", `Partial result (${e.part}): ${e.message} [${e.code}]`));
+  $("#monBanners").innerHTML = b.join("");
+
+  const card = (k, v, c = "", tip = "") => `<div class="card" title="${esc(tip)}"><div class="k">${k}</div><div class="v ${c}">${v}</div></div>`;
+  if (s) {
+    const n = (d) => Object.values(s.by_point).reduce((a, v) => a + (v[d] || 0), 0);
+    const lat = Object.entries(s.latency_ms).map(([k, v]) => `${k} ${v.p50 ?? "–"}/${v.p95 ?? "–"}`).join(" · ");
+    $("#statCards").innerHTML = card("Decisions", s.total) + card("Allowed", n("allow"), "d-allow") +
+      card("Transformed", n("transform"), "d-transform") + card("Denied", n("deny"), "d-deny") +
+      card("Errors (fail closed)", n("error"), "d-deny") +
+      card("Correlated (exact)", `${s.linked} / ${s.total}`, "", "Decisions whose parent span is the APIM request that evaluated them.") +
+      card("Policy latency p50/p95 ms", lat || "–", "small");
+    $("#byPoint").innerHTML = bars(s.by_point);
+  } else {
+    $("#statCards").innerHTML = card("Totals", "unavailable", "d-deny"); $("#byPoint").innerHTML = "";
+  }
+  if (!rows) { $("#decisionsTable").innerHTML = `<tr><td class="muted">Rows unavailable.</td></tr>`; return; }
   $("#decisionsTable").innerHTML = `<tr><th>Time</th><th>Tenant</th><th>Agent</th><th title="Where APIM evaluated">Point</th><th>Tool</th>
-      <th>Decision</th><th title="Reason returned by the policy">Reason</th><th>Policy</th><th title="Time spent in Unified Moderate">Latency</th><th>Request</th></tr>` +
-    rows.slice(0, 300).map((r) => `<tr><td class="small">${fmtTime(r.received)}</td><td>${esc(r.tenant)}</td><td>${esc(r.agent)}</td>
-      <td class="mono">${esc(r.point)}</td><td class="mono">${esc(r.tool || "")}</td>
-      <td><span class="pill d-${esc(r.decision)}">${esc(r.decision)}</span></td>
-      <td class="small" title="${esc(r.message)}">${esc(r.reason || "")}</td>
+      <th>Decision</th><th title="Policy reason code; free text is shown as redacted">Reason</th><th>Policy</th><th title="Time spent in Unified Moderate">Latency</th>
+      <th title="APIM request that evaluated the decision">Gateway request</th><th>Trace</th></tr>` +
+    rows.map((r) => {
+      const g = r.gateway_request;
+      const req = g ? `${esc(g.api || "")} ${g.result_code ?? ""}` : `<span class="muted" title="No exact parent request found">unlinked</span>`;
+      const tr = r.operation_id ? `<button class="small" data-op="${esc(r.operation_id)}" title="${r.gateway_requests_in_trace} APIM request(s) in this trace">${r.gateway_requests_in_trace}×</button>` : "";
+      return `<tr><td class="small">${fmtIso(r.time)}</td><td>${esc(r.tenant || "")}</td><td>${esc(r.agent || "")}</td>
+      <td class="mono">${esc(r.point || "")}</td><td class="mono">${esc(r.tool || "")}</td>
+      <td><span class="pill d-${esc(r.decision || "error")}">${esc(r.decision || "unknown")}</span></td>
+      <td class="small">${esc(r.reason || "")}</td>
       <td class="mono small">${esc(r.policy || "")}${r.version ? ` v${esc(r.version)}` : ""}</td>
-      <td class="small">${r.latency_ms != null ? `${r.latency_ms} ms` : ""}</td><td class="mono small">${esc(r.request_id || "")}</td></tr>`).join("");
+      <td class="small">${r.latency_ms != null ? `${r.latency_ms} ms` : ""}</td><td class="small">${req}</td><td>${tr}</td></tr>`;
+    }).join("");
+}
+
+async function loadTrace(op) {
+  $("#monTracePanel").hidden = false; $("#monTraceId").textContent = op; $("#monTrace").innerHTML = `<div class="muted small">Loading…</div>`;
+  const t = await monApi(`/api/monitoring/trace/${encodeURIComponent(op)}`);
+  if (!t || t.status === "error") {
+    const err = (t && t.error) || { code: "unknown", message: "No response" };
+    $("#monTrace").innerHTML = banner("err", `${err.message} (${err.code})`); return;
+  }
+  const items = [
+    ...t.gateway_requests.map((r) => ({ time: r.time, html: `<b>APIM request</b> ${esc(r.api || "")} ${esc(r.operation || "")} · ${esc(r.tenant || "")} · ${r.result_code ?? "?"} · ${r.duration_ms ?? "?"} ms${r.parent_in_trace ? ` <span class="muted">(called by another APIM request in this trace)</span>` : ""}` })),
+    ...t.gateway_calls.map((c) => ({ time: c.time, html: `<span class="muted">APIM → </span>${esc(c.service)} · ${c.result_code ?? "?"} · ${c.duration_ms ?? "?"} ms` })),
+    ...t.decisions.map((d) => ({ time: d.time, html: `<span class="pill d-${esc(d.decision || "error")}">${esc(d.decision || "unknown")}</span> ${esc(d.point || "")} ${esc(d.tool || "")} · ${esc(d.reason || "")} · ${d.latency_ms ?? "?"} ms <span class="muted">(${d.correlation})</span>` })),
+  ].sort((a, b) => String(a.time).localeCompare(String(b.time)));
+  const notes = [];
+  if (t.status === "empty") notes.push(banner("info", "No APIM telemetry for this trace id in the last 30 days."));
+  if (t.truncated) notes.push(banner("info", "Trace truncated to the first 200 items."));
+  for (const e of t.errors || []) notes.push(banner("warn", `Partial result: ${e.message} [${e.code}]`));
+  $("#monTrace").innerHTML = notes.join("") + `<ul class="mon-trace">${items.map((i) => `<li><span class="small muted">${fmtIso(i.time)}</span> ${i.html}</li>`).join("")}</ul>`;
 }
 
 // ------------------------------------------------------------------ tenants

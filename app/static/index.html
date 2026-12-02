@@ -204,20 +204,33 @@
 
   <!-- MONITORING -->
   <section id="monitor" class="tab">
-    <p class="muted small help-line">Every decision APIM takes is sent here (recent, in memory) and to Application Insights as a
-      trace with source <span class="mono">agent-controls</span>, correlated with the request. Durable queries: <span class="mono">docs/monitoring.kql</span>.</p>
+    <p class="muted small help-line">Decisions APIM recorded in Application Insights (trace source <span class="mono">agent-controls</span>),
+      read with the app's managed identity. Only metadata is shown; message text is never read back. More queries:
+      <span class="mono">docs/monitoring.kql</span>.</p>
     <div class="row">
+      <label>Window <select id="monWindow"><option value="1h">last hour</option><option value="24h" selected>last 24 hours</option>
+        <option value="7d">last 7 days</option><option value="30d">last 30 days</option></select></label>
       <label>Tenant <select id="monTenant"><option value="">all tenants</option></select></label>
+      <label>Agent <select id="monAgent"><option value="">all agents</option></select></label>
       <label>Point <select id="monPoint"><option value="">all points</option></select></label>
       <label>Decision <select id="monDecision"><option value="">any</option><option>allow</option>
         <option>deny</option><option>transform</option><option>error</option></select></label>
       <button id="monRefresh">Refresh</button>
-      <label class="inline"><input type="checkbox" id="monAuto"> auto-refresh</label>
+      <label class="inline"><input type="checkbox" id="monAuto"> auto-refresh (60 s)</label>
     </div>
+    <div class="muted small mono" id="monSource"></div>
+    <div id="monBanners"></div>
     <div class="grid cards" id="statCards"></div>
     <div class="panel"><h2>Decisions by point</h2><div id="byPoint"></div></div>
     <div class="panel"><h2>Gateway decisions</h2>
       <div class="scroll"><table id="decisionsTable"></table></div></div>
+    <div class="panel" id="monTracePanel" hidden><h2>Trace <span class="mono small" id="monTraceId"></span>
+      <button id="monTraceClose" class="small">close</button></h2><div id="monTrace"></div></div>
+    <p class="muted small">Exact correlation means the decision's parent is the APIM request that evaluated it. Foundry and
+      Content Safety internal spans are not exported, so a trace shows only what APIM observed: its requests, its calls to
+      Agent Controls, Foundry and the control plane, and its decisions. MCP calls without a propagated trace context appear as
+      separate traces. Records written before message redaction may still contain message text in Application Insights; they
+      are not deleted (retention applies) and are never displayed here.</p>
   </section>
 
   <!-- TENANTS -->

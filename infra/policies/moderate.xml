@@ -106,8 +106,17 @@
     arr.Add(JObject.Parse((string)context.Variables["umRecord"]));
     return arr.ToString(Newtonsoft.Json.Formatting.None);
   }" />
+<!-- Application Insights gets metadata only: no message text, and the reason only when it is a short code. -->
 <trace source="agent-controls" severity="information">
-  <message>@((string)context.Variables["umRecord"])</message>
+  <message>@{
+      var rec = JObject.Parse((string)context.Variables["umRecord"]);
+      rec.Remove("message");
+      var reason = (string)rec["reason"];
+      if (!string.IsNullOrEmpty(reason) && !System.Text.RegularExpressions.Regex.IsMatch(reason, "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$")) {
+        rec["reason"] = "redacted";
+      }
+      return rec.ToString(Newtonsoft.Json.Formatting.None);
+    }</message>
 </trace>
 <send-one-way-request mode="new" timeout="10">
   <set-url>{{agenthooks-app-url}}/api/gateway/decisions</set-url>
