@@ -46,6 +46,25 @@ POST /mcp/{agent}    (MCP streamable HTTP, JSON-RPC)
   outbound         : post_tool_call moderation on the result → deny = error result / transform = rewritten
 ```
 
+### Invocation and authentication
+
+The browser sends the shared **admin key** as `x-admin-key` to the app's management API. The
+Playground endpoint then calls APIM with the selected tenant's product subscription key; external
+callers use their own product key and do not need the app's admin key. APIM checks the input policy,
+removes the subscription key, obtains an Entra token with its system-assigned managed identity, and
+calls the Foundry Responses API with the mapped `agent_reference`. That identity has the Azure AI
+User role on the Foundry account. APIM also uses managed identity to call Agent Controls.
+
+When Foundry invokes an MCP tool, its per-agent project connection sends the tenant's APIM product
+key back to `/mcp/<agent>`. APIM checks the tool call and adds a separate shared secret before
+forwarding to the app's MCP server. The app uses its own managed identity to manage Foundry,
+policies, Blob and APIM; these identities and keys serve different boundaries.
+
+The admin key is a demo-wide shared secret, not a per-user Entra sign-in. It is generated during
+provisioning, stored as a Container Apps secret, and retained by the UI in browser local storage.
+Anyone holding it can administer the demo. An empty `APP_ADMIN_KEY` disables the app's admin check;
+do not use that configuration for a shared deployment.
+
 Other MCP methods (`initialize`, `tools/list`, notifications) pass through without moderation.
 
 The fragment `infra/policies/moderate.xml` builds the Unified Moderate request:
@@ -120,9 +139,10 @@ authenticated with APIM's managed identity. Synthetic examples:
  "context": {"agentId": "contoso-retail/support-agent", "sessionId": "<same MCP request ID>", "sequence": 2, "extensions": "…"}}
 ```
 
-Not sent: subscription keys, the agent's instructions or model, earlier conversation turns, user
-identity. Tool calls arrive as separate MCP requests, so their `sessionId` is the MCP request's APIM
-ID and is not correlated with the invoke call. The tool names above are illustrative.
+Not sent as separate fields: subscription keys, the agent's instructions or model, earlier
+conversation turns, or user identity. Message and tool content may themselves contain sensitive
+data. Tool calls arrive as separate MCP requests, so their `sessionId` is the MCP request's APIM ID
+and is not correlated with the invoke call. The tool names above are illustrative.
 
 ### Points not covered
 

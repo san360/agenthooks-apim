@@ -97,12 +97,14 @@ Keep keys out of screenshots, issues and logs.
 1. **Overview:** the four enforced points and the live policy matrix (which published version each
    agent uses in APIM).
 2. **Policies:** pick an agent. **Fetch / refresh Azure list** reads published `raiPolicies` and
-   referenced `raiRegos` associated with that agent's saved versions. **Import to editor draft**
-   fetches their current ARM contents without changing any saved version, activation or APIM mapping.
+   referenced `raiRegos` associated with that agent's saved versions. **View raw JSON** shows the
+   full Azure ARM response bodies without changing the editor. **Import to editor draft** also shows
+   the responses and loads the artifacts without changing any saved version, activation or APIM mapping.
    Other agents' and unassociated account policies are excluded. Or start from a local template.
    Edit `policy.json` / Rego, **Validate**, **Save as new version**,
    then **Activate** (publishes the version to Agent Controls if needed and points APIM at it;
-   **Push / Publish vN** uploads that saved version without going live, **ARM** shows the payloads).
+   **Push / Publish vN** uploads that saved version without going live; **ARM** previews the
+   outgoing publish payloads, not the fetched responses).
    The receipt shows version, full policy/Rego resource IDs and whether the APIM mapping was updated.
    Unsaved editor changes are never included in a publish. The new version is
    enforced within about a minute, with no redeploy. **Save agent** updates the Foundry agent's

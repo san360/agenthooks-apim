@@ -13,8 +13,10 @@
     and Foundry user (Responses API).
   - Developer principal (from azd): the same data-plane roles for local runs.
 - **Secrets**: the APIM → app shared secret, the admin key and the tenant subscription keys
-  (read from APIM at deploy time) are Container Apps secrets. Keys never reach the browser. No
-  model or safety keys exist (Entra ID only).
+  (read from APIM at deploy time) are Container Apps secrets. Tenant keys and the APIM → app secret
+  do not reach the browser; the admin key entered in the UI is retained in browser local storage.
+  It is a demo-wide shared secret, not per-user authentication. An empty `APP_ADMIN_KEY` disables
+  the admin check. No model or safety keys exist (Entra ID only).
 - The Foundry project connections `apim-<tenant>-<agent>` are created by the app, not by Bicep.
 
 ## Local run
@@ -51,6 +53,14 @@ GETs the manifest and its associated unencoded Rego modules. Missing resources, 
 unsupported formats/encodings or references outside the saved version produce an explicit error.
 Nothing is saved or activated by fetching; existing versions and gateway routing are unchanged.
 
+**View raw JSON** reads the complete ARM GET response bodies for the policy and its associated
+Rego resources without changing the editor. Import also displays these bodies. Each response is
+displayed as received, preserving its original JSON text; this is distinct from the **ARM**
+publish-request preview. A policy can be inspected even if its format cannot be imported. Missing, invalid or
+out-of-scope Rego references are reported alongside the available responses; cross-agent Rego
+resources are never fetched. The bodies may contain resource identifiers and policy contents:
+do not include them in public issues or logs.
+
 After import, **Validate**, then **Save as new version**. **Push / Publish vN** uploads the saved
 artifacts to new content-addressed resources (or republishes idempotently), not unsaved editor text.
 For an inactive version, it does not change APIM. **Activate** publishes if needed and updates the
@@ -62,7 +72,8 @@ Allow about a minute for Azure propagation. No resource is deleted.
 
 The admin-protected read endpoints are
 `GET /api/tenants/{tenant}/agents/{agent}/hosted-policies` and
-`GET /api/tenants/{tenant}/agents/{agent}/hosted-policies/{policyName}`.
+`GET /api/tenants/{tenant}/agents/{agent}/hosted-policies/{policyName}` (importable artifacts), and
+`GET /api/tenants/{tenant}/agents/{agent}/hosted-policies/{policyName}/raw` (read-only response bodies).
 
 ## Monitoring
 

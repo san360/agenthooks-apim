@@ -223,7 +223,20 @@ async def hosted_policies(tid: str, aid: str):
 async def fetch_hosted_policy(tid: str, aid: str, name: str):
     t, a = _404(lambda: (store.tenant(tid), store.agent(tid, aid)))
     try:
-        return await publisher.fetch_hosted(t, a, name)
+        result = await publisher.fetch_hosted(t, a, name)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    except KeyError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except (publisher.PublishError, httpx.HTTPError, AzureError) as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+@app.get("/api/tenants/{tid}/agents/{aid}/hosted-policies/{name}/raw", dependencies=[Depends(admin)])
+async def fetch_hosted_policy_raw(tid: str, aid: str, name: str):
+    t, a = _404(lambda: (store.tenant(tid), store.agent(tid, aid)))
+    try:
+        result = await publisher.fetch_hosted_raw(t, a, name)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
     except KeyError as exc:
         raise HTTPException(404, str(exc)) from exc
     except (publisher.PublishError, httpx.HTTPError, AzureError) as exc:
