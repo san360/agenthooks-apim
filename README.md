@@ -48,7 +48,7 @@ Details: [architecture](docs/architecture.md) · [operations and limits](docs/op
 | **Tenant** | An APIM product + its subscription key + the agents it owns (fictitious *Contoso Retail* and *Fabrikam Finance*). The key decides the tenant; an `x-tenant-id` header sent by a caller is ignored. Another tenant's agent returns 404. |
 | **Agent** | A Foundry prompt agent (instructions, model, tools). Its MCP tool points at `APIM /mcp/<agent>` through its own Foundry project connection `apim-<tenant>-<agent>`, which carries the tenant's key. |
 | **Policy** | ACS manifest (`policy.json`: which points are governed, which classifiers run) + Rego rules (business limits). Published as ARM `raiPolicies` / `raiRegos` resources under the Content Safety account, not inside a Foundry agent. |
-| **Agent binding** | Policies are not intrinsically attached to Foundry agents. This demo identifies resources by tenant + agent + version + content digest; APIM's `agent-policies-<tenant>` named value maps each agent's gateway route to its selected policy. |
+| **Agent binding** | Policies are not intrinsically attached to Foundry agents. This demo identifies resources by tenant + agent + version + content digest; APIM's `agent-policies-<tenant>` named value maps each agent's gateway route to its selected policy. See [mapping and Unified Moderate payloads](docs/architecture.md#agent--policy-mapping). |
 | **Template** | Local starter manifest/Rego files shipped in `app/policies/templates`, not a stored Azure policy. Loading one only fills the editor; save and publish it explicitly. |
 | **Version lifecycle** | Author → Validate → Save version → Activate (= publish if needed + update APIM) → APIM uses it. Older versions stay available for rollback. |
 

@@ -95,6 +95,33 @@
         <li><b>Publish</b> alone uploads a draft to Agent Controls without making it live (useful to check the ARM side compiles it).</li>
       </ol>
     </details>
+    <details class="panel help">
+      <summary>Agent ↔ policy mapping, and what APIM sends to Agent Controls on each call</summary>
+      <p><b>Mapping.</b> The only live link between an agent and its policy is the APIM named value
+        <span class="mono">agent-policies-&lt;tenant&gt;</span> (base64 JSON), written by this app when a version is activated.
+        The tenant's product policy decodes it; the API policy looks up the agent and passes its policy name to Agent Controls.
+        An agent missing from it gets 404. Example (synthetic, decoded):</p>
+      <pre class="result">{"support-agent": {"p": "contoso-retail-support-agent-v1-0123abcd", "v": 1, "f": "contoso-retail-support-agent"}}</pre>
+      <p><span class="mono">p</span> = <span class="mono">raiPolicies</span> name sent as <span class="mono">policyId</span>,
+        <span class="mono">v</span> = version (for decision records), <span class="mono">f</span> = Foundry agent name APIM invokes.
+        The Foundry agent itself stores no policy reference.</p>
+      <p><b>Payload.</b> For each point APIM POSTs one <span class="mono">content:unifiedModerate</span> request (APIM managed identity).
+        Example for <b>input</b> (synthetic):</p>
+      <pre class="result">{"policyId": "contoso-retail-support-agent-v1-0123abcd", "source": "input",
+ "content": "Where is my order 1042?",
+ "context": {"agentId": "contoso-retail/support-agent", "sessionId": "&lt;previous_response_id or APIM request ID&gt;",
+             "sequence": 1, "extensions": "{\"tenant_id\":\"contoso-retail\",\"gateway\":\"apim\",\"apim_request_id\":\"…\"}"}}</pre>
+      <table>
+        <tr><th>Point</th><th><span class="mono">content</span></th><th>Extra fields</th></tr>
+        <tr><td>input</td><td>the user <span class="mono">message</span></td><td>–</td></tr>
+        <tr><td>output</td><td>the agent's final answer text</td><td>–</td></tr>
+        <tr><td>pre_tool_call</td><td>the tool arguments as JSON</td><td><span class="mono">toolName</span>, <span class="mono">toolCallId</span></td></tr>
+        <tr><td>post_tool_call</td><td>the tool result text</td><td><span class="mono">toolName</span>, <span class="mono">toolCallId</span>, <span class="mono">toolArguments</span>, <span class="mono">toolResultIsError</span></td></tr>
+      </table>
+      <p><b>Not sent:</b> subscription keys, the agent's instructions, earlier conversation turns, or user identity.
+        Tool-call requests use the MCP request's APIM ID as <span class="mono">sessionId</span>, so they are not
+        linked to the invoke call's session.</p>
+    </details>
     <div class="row">
       <label title="The demo's saved policy versions and APIM binding are scoped to this tenant and agent.">Agent <select id="polAgent"></select></label>
       <label title="Starting points shipped with the demo. Loading one only fills the editor.">Template <select id="polTemplate"></select></label>

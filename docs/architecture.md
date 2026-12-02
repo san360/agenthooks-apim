@@ -57,6 +57,65 @@ inconsistent verdict, and treats `400 "does not govern requested source"` as `al
 `not_governed`. Each decision is written as an APIM `trace` (source `agent-controls`) and posted
 one-way to the app's `/api/gateway/decisions` for the Monitoring tab.
 
+### Agent ↔ policy mapping
+
+A published policy is not attached to a Foundry agent, and the Foundry agent stores no policy
+reference. The binding lives only in APIM, per tenant:
+
+1. The app's store holds each agent's versions; the **active** version records the published
+   `raiPolicies` name (`hosted.policy_name`).
+2. `app/store/apim_sync.py` (`routing()`/`push()`) writes the named value
+   `agent-policies-<tenant>` = base64 of JSON like this (synthetic):
+
+   ```json
+   {"kb-agent":      {"p": "contoso-retail-kb-agent-v1-89ab4567",      "v": 1, "f": "contoso-retail-kb-agent"},
+    "support-agent": {"p": "contoso-retail-support-agent-v1-0123abcd", "v": 1, "f": "contoso-retail-support-agent"}}
+   ```
+
+   `p` is the `raiPolicies` name sent to Unified Moderate as `policyId`, `v` the version (copied into
+   decision records), `f` the Foundry agent name APIM invokes. Only agents whose active version is
+   published appear; others get 404.
+3. `product.xml` decodes the tenant's named value into `routing`; `agents-invoke.xml` (body `agent`)
+   and `mcp.xml` (path `/mcp/{agent}`) select the agent's entry as `route`; `moderate.xml` uses
+   `route.p`. Activating another version rewrites the named value; nothing else changes.
+
+To inspect the live mapping: Tenants tab (APIM routing), or
+`az apim nv show -g <rg> --service-name <apim> --named-value-id agent-policies-<tenant>` and base64-decode
+the value.
+
+### What Agent Controls receives per call
+
+One `POST {endpoint}/contentsafety/content:unifiedModerate?api-version=2026-09-01-preview` per point,
+authenticated with APIM's managed identity. Synthetic examples:
+
+```jsonc
+// input — POST /agents/invoke {"agent":"support-agent","message":"Where is my order 1042?"}
+{"policyId": "contoso-retail-support-agent-v1-0123abcd", "source": "input",
+ "content": "Where is my order 1042?",
+ "context": {"agentId": "contoso-retail/support-agent",
+             "sessionId": "<previous_response_id, else the APIM request ID>", "sequence": 1,
+             "extensions": "{\"tenant_id\":\"contoso-retail\",\"gateway\":\"apim\",\"apim_request_id\":\"<id>\"}"}}
+
+// output — same request, after Foundry answers
+{"policyId": "…", "source": "output", "content": "<final answer text>",
+ "context": {"agentId": "contoso-retail/support-agent", "sessionId": "<same>", "sequence": 2, "extensions": "…"}}
+
+// pre_tool_call — Foundry calls POST /mcp/support-agent tools/call
+{"policyId": "…", "source": "pre_tool_call", "content": "{\"order_id\":\"1042\"}",
+ "toolName": "get_order_status", "toolCallId": "mcp-<APIM request ID>",
+ "context": {"agentId": "contoso-retail/support-agent", "sessionId": "<MCP request's APIM ID>", "sequence": 1, "extensions": "…"}}
+
+// post_tool_call — the tool result (text parts joined); skipped when the result has no text
+{"policyId": "…", "source": "post_tool_call", "content": "<tool result text>",
+ "toolName": "get_order_status", "toolCallId": "mcp-<APIM request ID>",
+ "toolArguments": "{\"order_id\":\"1042\"}", "toolResultIsError": false,
+ "context": {"agentId": "contoso-retail/support-agent", "sessionId": "<same MCP request ID>", "sequence": 2, "extensions": "…"}}
+```
+
+Not sent: subscription keys, the agent's instructions or model, earlier conversation turns, user
+identity. Tool calls arrive as separate MCP requests, so their `sessionId` is the MCP request's APIM
+ID and is not correlated with the invoke call. The tool names above are illustrative.
+
 ### Points not covered
 
 `agent_startup`, `pre_model_call`, `post_model_call` and `agent_shutdown` happen inside Foundry and
