@@ -305,9 +305,15 @@ async def publish(tid: str, aid: str, ver: int):
 
 @app.get("/api/coverage", dependencies=[Depends(admin)])
 async def coverage():
+    """Active policy per agent. `desired` comes from this app's store; `gateway` is what the APIM
+    named value actually contains (read-only ARM GET), or `unknown` when it could not be read."""
     rows = []
     for t in store.tenants():
         route = apim_sync.routing(t)
+        try:
+            observed = await apim_sync.current(t["id"])
+        except Exception:
+            observed = None
         for a in t["agents"]:
             pol = store.active_policy(t["id"], a["id"])
             m = (pol or {}).get("manifest", {})
@@ -315,7 +321,10 @@ async def coverage():
             rows.append({
                 "tenant": t["id"], "agent": a["id"], "version": (pol or {}).get("version"),
                 "policy": ((pol or {}).get("hosted") or {}).get("policy_name"),
-                "live": a["id"] in route, "foundry": bool(a.get("foundry")),
+                "desired": a["id"] in route,
+                "gateway": apim_sync.gateway_state(a["id"], route, observed),
+                "gateway_route": (observed or {}).get(a["id"]),
+                "foundry": bool(a.get("foundry")),
                 "points": {p: ({"bound": True, "annotators": list((ips[p].get("annotations") or {}).keys())}
                                if p in ips else {"bound": False}) for p in POINTS},
             })

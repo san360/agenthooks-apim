@@ -123,7 +123,7 @@ function renderStatus() {
   const live = state.tenants.reduce((n, t) => n + Object.keys(t.routing || {}).length, 0);
   $("#statusCards").innerHTML = [
     card("Tenants (APIM products)", `${state.tenants.length}`, undefined, "Each tenant is an APIM product with its own subscription key."),
-    card("Agents live at the gateway", `${live} / ${agents}`, live === agents, "Agents whose active policy version is published and routed by APIM."),
+    card("Agents with a routable policy", `${live} / ${agents}`, live === agents, "App state: agents whose active version is published, so the app routes them in APIM. The table below shows what APIM's named value actually contains."),
     card("Foundry Agent Service", c.foundry_configured ? `connected · ${c.model}` : "not configured", c.foundry_configured),
     card("Agent Controls (policy service)", c.agent_controls_configured ? "connected" : "not configured", c.agent_controls_configured),
     card("APIM gateway", c.apim_gateway_url ? "configured" : "not configured", !!c.apim_gateway_url, c.apim_gateway_url),
@@ -140,17 +140,27 @@ function renderPoints() {
     Object.entries(c.not_covered).map(([p, why]) => `<div class="point off"><b>${p}</b><div class="where">not enforced</div><div>${esc(why)}</div></div>`).join("");
 }
 
+function gatewayPill(r) {
+  const want = r.desired ? "the app wants it routed" : "the app does not route it (no published active version)";
+  const got = r.gateway_route ? ` APIM has ${r.gateway_route.p} (v${r.gateway_route.v}).` : "";
+  const pill = (cls, text, tip) => `<span class="pill ${cls}" title="${esc(tip)}">${text}</span>`;
+  if (r.gateway === "routed") return pill("d-allow", "routed", `APIM's named value matches the active version.${got}`);
+  if (r.gateway === "differs") return pill("d-deny", "differs", `APIM routes another policy/version; ${want}.${got} The periodic reconcile corrects this.`);
+  if (r.gateway === "not_routed") return pill("d-deny", "not routed", `APIM's named value does not list this agent (404 at the gateway); ${want}.`);
+  return pill("", "unknown", `APIM was not read (local run, permissions or error); ${want}. Not a gateway observation.`);
+}
+
 async function loadCoverage() {
   let rows; try { rows = await api("/api/coverage"); } catch (e) { return; }
   const pts = state.config.points.map((p) => p.id);
   $("#coverage").innerHTML = `<tr><th>Tenant</th><th>Agent</th>
       <th title="The active version is the one APIM enforces.">Active version</th>
       <th title="Content-addressed raiPolicies name in Agent Controls. APIM sends it as policyId.">Published policy</th>
-      <th title="Whether APIM currently routes this agent (its tenant named value lists it).">At the gateway</th>
+      <th title="Read from APIM's agent-policies-<tenant> named value and compared with the app's desired route. 'unknown' means APIM could not be read (local run, permissions or error); it is not a gateway observation.">APIM named value</th>
       ${pts.map((p) => `<th class="c" title="${esc(POINT_HELP[p])}">${p}</th>`).join("")}</tr>` +
     rows.map((r) => `<tr><td>${esc(r.tenant)}</td><td>${esc(r.agent)}</td><td>${r.version ? "v" + r.version : "–"}</td>
       <td class="mono small">${esc(r.policy || "not published")}</td>
-      <td>${r.live ? '<span class="pill d-allow">live</span>' : '<span class="pill d-deny">not routed</span>'}</td>
+      <td>${gatewayPill(r)}</td>
       ${pts.map((p) => {
         const x = r.points[p];
         return `<td class="c ${x.bound ? "cov-on" : "cov-off"}" title="${x.bound ? "classifiers: " + esc(x.annotators.join(", ") || "none") : "not bound"}">${x.bound ? "✓" : "–"}</td>`;
@@ -440,7 +450,7 @@ function renderTenants() {
         <span title="The app holds this tenant's subscription key so the Playground can call through APIM">subscription key</span> ${t.has_key ? '<span class="d-allow">available</span>' : '<span class="d-deny">missing</span>'} ·
         <span title="APIM named value with this tenant's agent → policy routing">routing named value</span> <span class="mono">${esc(t.named_value)}</span>
         ${t.apim_status?.at ? ` · last pushed ${fmtTime(t.apim_status.at)}` : ""}</div>
-      <table class="gap"><tr><th>Agent</th><th>Tools</th><th>Active version</th><th title="Policy ID APIM sends to Agent Controls for this agent">Policy at the gateway</th>
+      <table class="gap"><tr><th>Agent</th><th>Tools</th><th>Active version</th><th title="Policy the app routes this agent to (app state, written to APIM on activate/reconcile). The Overview table shows what APIM actually holds.">Routed policy (app)</th>
         <th title="Foundry prompt agent name (tenant-prefixed so names never collide)">Foundry agent</th></tr>
       ${t.agents.map((a) => `<tr><td>${esc(a.name)} <span class="mono muted small">${esc(a.id)}</span></td>
         <td class="mono small">${esc(a.tools.join(", "))}</td><td>v${a.active_version}</td>

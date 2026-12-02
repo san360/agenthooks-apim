@@ -79,7 +79,15 @@ reference. The binding lives only in APIM, per tenant:
    and `mcp.xml` (path `/mcp/{agent}`) select the agent's entry as `route`; `moderate.xml` uses
    `route.p`. Activating another version rewrites the named value; nothing else changes.
 
-To inspect the live mapping: Tenants tab (APIM routing), or
+   **Desired vs observed.** The app's store (`apim_sync.routing()`) is the *desired* mapping; APIM's
+   named value is what the gateway actually uses. They can differ briefly (failed write, reconcile not
+   yet run) or durably (missing ARM permission). `/api/coverage` reads the named value with a read-only
+   ARM GET (`apim_sync.current()`) and reports per agent `desired` (bool), `gateway` = `routed` (matches),
+   `differs` (other policy/version), `not_routed` (absent, 404) or `unknown` (not read: local run,
+   permission or error), and `gateway_route` (the observed entry). `/api/apim/routing` returns both maps
+   per tenant. The Tenants tab and the "routable" status card show app state only.
+
+   To inspect the live mapping: the Overview table, `/api/apim/routing`, or
 `az apim nv show -g <rg> --service-name <apim> --named-value-id agent-policies-<tenant>` and base64-decode
 the value.
 

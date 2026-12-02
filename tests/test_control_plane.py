@@ -71,6 +71,22 @@ def test_routing_only_includes_published_active_versions():
     assert apim_sync.decode("e30=") == {}
 
 
+def test_gateway_state_compares_desired_with_observed_named_value():
+    desired = {"a1": {"p": "new", "v": 2, "f": "t1-a1"}}
+    assert apim_sync.gateway_state("a1", desired, None) == "unknown"
+    assert apim_sync.gateway_state("a1", desired, {}) == "not_routed"
+    assert apim_sync.gateway_state("a1", desired, {"a1": {"p": "new", "v": 2, "f": "t1-a1"}}) == "routed"
+    assert apim_sync.gateway_state("a1", desired, {"a1": {"p": "old", "v": 1, "f": "t1-a1"}}) == "differs"
+    assert apim_sync.gateway_state("a2", desired, {"a2": {"p": "x", "v": 1, "f": "t1-a2"}}) == "differs"
+
+
+def test_coverage_reports_unknown_when_apim_is_not_read(client, monkeypatch):
+    monkeypatch.setattr(settings, "apim_resource_id", "")
+    rows = client.get("/api/coverage", headers={"x-admin-key": "admin"}).json()
+    assert rows and all(r["gateway"] == "unknown" and r["gateway_route"] is None for r in rows)
+    assert all("live" not in r and isinstance(r["desired"], bool) for r in rows)
+
+
 def _rpc(method, params=None):
     return {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
 

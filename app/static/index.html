@@ -61,7 +61,7 @@
       <div id="pointsInfo" class="points"></div>
     </div>
     <div class="panel">
-      <h2>Live policy per agent <small>✓ the active version checks this point · – not bound</small></h2>
+      <h2>Active policy per agent <small>✓ the active version checks this point · – not bound · APIM column is read from the named value</small></h2>
       <div class="scroll"><table id="coverage"></table></div>
     </div>
   </section>
@@ -105,6 +105,9 @@
       <p><span class="mono">p</span> = <span class="mono">raiPolicies</span> name sent as <span class="mono">policyId</span>,
         <span class="mono">v</span> = version (for decision records), <span class="mono">f</span> = Foundry agent name APIM invokes.
         The Foundry agent itself stores no policy reference.</p>
+      <p><b>Desired vs observed.</b> The app's store is the <i>desired</i> mapping (active + published version).
+        Only the named value in APIM is what the gateway uses. The Overview table reads it (read-only) and shows
+        <i>routed</i>, <i>differs</i>, <i>not routed</i> or <i>unknown</i> when it could not be read, e.g. a local run.</p>
       <p><b>Payload.</b> For each point APIM POSTs one <span class="mono">content:unifiedModerate</span> request (APIM managed identity).
         Example for <b>input</b> (synthetic):</p>
       <pre class="result">{"policyId": "contoso-retail-support-agent-v1-0123abcd", "source": "input",
