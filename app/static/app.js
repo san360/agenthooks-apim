@@ -173,7 +173,9 @@ async function loadCoverage() {
 // ------------------------------------------------------------------ policies
 $("#polAgent").addEventListener("change", selectPolicyAgent);
 async function selectPolicyAgent() {
-  const k = $("#polAgent").value; if (!k) return;
+  const k = $("#polAgent").value;
+  clearHostedRaw();
+  if (!k) return;
   const selection = state.policySelection = (state.policySelection || 0) + 1;
   const { tid, aid } = findAgent(k);
   const a = await api(`/api/tenants/${tid}/agents/${aid}`);
@@ -240,9 +242,36 @@ function publishReceipt(title, hosted, apim) {
     ${(hosted.rego_ids || []).map((id) => `<div>Rego: ${esc(id)}</div>`).join("")}</div>`;
 }
 
+function clearHostedRaw() {
+  state.rawRequest = (state.rawRequest || 0) + 1;
+  $("#hostedRaw").classList.add("hidden");
+  $("#hostedRawBodies").replaceChildren();
+  $("#hostedRawWarnings").textContent = "";
+}
+
+function showHostedRaw(raw, name) {
+  $("#hostedRawTitle").textContent = `Raw Azure ARM response bodies: ${name}`;
+  const contents = $("#hostedRawBodies");
+  contents.replaceChildren();
+  const add = (title, text) => {
+    const heading = document.createElement("h3");
+    const body = document.createElement("pre");
+    heading.textContent = title;
+    body.className = "result";
+    body.textContent = text;
+    contents.append(heading, body);
+  };
+  add("raiPolicies response", raw.policy);
+  for (const rego of raw.regos) add(`raiRegos response: ${rego.name}`, rego.body);
+  $("#hostedRawWarnings").textContent = raw.warnings.join(" · ");
+  $("#hostedRaw").classList.remove("hidden");
+  $("#hostedRaw").open = true;
+}
+
 $("#fetchPolicies").addEventListener("click", (e) => guard(e.target, async () => {
   const k = state.agentKey, selection = state.policySelection;
   const { tid, aid } = findAgent(k);
+  clearHostedRaw();
   $("#hostedPolicies").innerHTML = "";
   $("#hostedInfo").textContent = "Reading Content Safety ARM resources...";
   let result;
@@ -255,18 +284,36 @@ $("#fetchPolicies").addEventListener("click", (e) => guard(e.target, async () =>
   $("#hostedInfo").textContent = `${result.policies.length} published policies. Account: ${result.account_id}. ${result.scope}`;
   $("#hostedPolicies").innerHTML = `<tr><th>Saved version</th><th>Azure resources</th><th></th></tr>` +
     result.policies.map((p) => `<tr><td>v${p.version}</td><td class="mono small">${esc(p.policy_id)}
-      ${p.regos.map((r) => `<div>${esc(r.id || r.name)}${r.available ? "" : " (missing)"}${r.associated ? "" : " (outside saved version; cannot import)"}</div>`).join("")}</td>
-      <td><button data-policy="${esc(p.policy_name)}">Import to editor draft</button></td></tr>`).join("");
+      ${p.regos.map((r) => `<div>${esc(r.id || r.name)}${r.available ? "" : " (missing)"}${r.associated ? "" : " (outside saved version; cannot import)"}</div>`).join("")}
+      ${p.reference_error ? `<div class="d-deny">${esc(p.reference_error)}</div>` : ""}</td>
+      <td class="actions"><button data-act="raw" data-policy="${esc(p.policy_name)}">View raw JSON</button>
+      <button data-act="import" data-policy="${esc(p.policy_name)}">Import to editor draft</button></td></tr>`).join("");
   $$("#hostedPolicies button").forEach((b) => b.addEventListener("click", () => guard(b, async () => {
+    if (b.dataset.act === "raw") {
+      clearHostedRaw();
+      const request = state.rawRequest;
+      let raw;
+      try { raw = await api(`/api/tenants/${tid}/agents/${aid}/hosted-policies/${encodeURIComponent(b.dataset.policy)}/raw`); }
+      catch (err) {
+        if (selection === state.policySelection && request === state.rawRequest) throw err;
+        return;
+      }
+      if (selection !== state.policySelection || $("#polAgent").value !== k || request !== state.rawRequest) return;
+      showHostedRaw(raw, b.dataset.policy);
+      return;
+    }
     if (!confirm("Replace the current editor draft with this Azure policy? Saved versions and the active APIM mapping will not change.")) return;
     stash();
     const snapshot = JSON.stringify(state.draft);
+    clearHostedRaw();
+    const request = state.rawRequest;
     const draft = await api(`/api/tenants/${tid}/agents/${aid}/hosted-policies/${encodeURIComponent(b.dataset.policy)}`);
     if (selection !== state.policySelection || $("#polAgent").value !== k) return;
     stash();
     if (snapshot !== JSON.stringify(state.draft)) throw new Error("Editor changed while fetching. Import again to replace it explicitly.");
     setDraft(draft.manifest, draft.modules,
       `Unsaved Azure import from v${draft.source.version}: ${draft.source.policy_id}. Validate, then Save as new version. APIM is unchanged.`);
+    if (request === state.rawRequest) showHostedRaw(draft.raw, b.dataset.policy);
     $("#versionNote").value = `Imported from ${draft.source.policy_name}`;
     toast("Fetched into editor only. No saved version or APIM mapping changed.");
   })));

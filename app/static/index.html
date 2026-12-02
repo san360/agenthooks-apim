@@ -121,7 +121,8 @@
         <tr><td>pre_tool_call</td><td>the tool arguments as JSON</td><td><span class="mono">toolName</span>, <span class="mono">toolCallId</span></td></tr>
         <tr><td>post_tool_call</td><td>the tool result text</td><td><span class="mono">toolName</span>, <span class="mono">toolCallId</span>, <span class="mono">toolArguments</span>, <span class="mono">toolResultIsError</span></td></tr>
       </table>
-      <p><b>Not sent:</b> subscription keys, the agent's instructions, earlier conversation turns, or user identity.
+      <p><b>Not sent as separate fields:</b> subscription keys, the agent's instructions, earlier conversation turns,
+        or user identity. The message and tool content may themselves contain sensitive data.
         Tool-call requests use the MCP request's APIM ID as <span class="mono">sessionId</span>, so they are not
         linked to the invoke call's session.</p>
     </details>
@@ -137,11 +138,19 @@
     <div class="panel">
       <h2>Fetch published policies from Azure</h2>
       <p class="muted small">Lists only Content Safety resources associated with the selected agent's saved versions.
-        Unassociated and other agents' policies are excluded. Import reads the manifest and referenced Rego into
-        the editor; it does not save, activate, publish or update APIM.</p>
+        Unassociated and other agents' policies are excluded. View raw JSON reads Azure response bodies without
+        changing the editor. Import fills the editor; neither action saves, activates, publishes or updates APIM.</p>
       <button id="fetchPolicies">Fetch / refresh Azure list</button>
       <div id="hostedInfo" class="muted small" role="status">Choose Fetch to read Azure.</div>
       <div class="scroll"><table id="hostedPolicies"></table></div>
+      <details id="hostedRaw" class="hidden">
+        <summary id="hostedRawTitle">Raw Azure ARM response bodies</summary>
+        <p class="muted small">Each complete JSON response body is shown exactly as returned by Azure;
+          this is not the ARM publish preview.
+          They may contain resource identifiers and policy contents. They are not saved to a policy version.</p>
+        <p id="hostedRawWarnings" class="d-deny small" role="status"></p>
+        <div id="hostedRawBodies"></div>
+      </details>
     </div>
     <div id="policyReceipt" class="panel hidden" role="status"></div>
     <div class="split">

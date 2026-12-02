@@ -51,7 +51,14 @@ def _resources(tenant: dict, agent: dict) -> dict:
     return resources
 
 
-async def _get(client: httpx.AsyncClient, url: str, token: str) -> dict:
+def _hosted_scope(tenant: dict, agent: dict, name: str) -> dict:
+    resources = _resources(tenant, agent)
+    if name not in resources:
+        raise KeyError("hosted policy is not associated with this agent's saved versions")
+    return resources[name]
+
+
+async def _get_response(client: httpx.AsyncClient, url: str, token: str) -> tuple[dict, str]:
     response = await client.get(url, headers={"Authorization": f"Bearer {token}"})
     if response.status_code != 200:
         raise PublishError(f"Fetch from Agent Controls failed: HTTP {response.status_code}: {response.text[:400]}")
@@ -61,6 +68,11 @@ async def _get(client: httpx.AsyncClient, url: str, token: str) -> dict:
         raise PublishError("Agent Controls returned invalid JSON") from exc
     if not isinstance(data, dict):
         raise PublishError("Agent Controls returned an invalid resource")
+    return data, response.text
+
+
+async def _get(client: httpx.AsyncClient, url: str, token: str) -> dict:
+    data, _ = await _get_response(client, url, token)
     return data
 
 
@@ -102,11 +114,20 @@ async def list_hosted(tenant: dict, agent: dict) -> dict:
         name = policy.get("name")
         if name not in allowed:
             continue
-        props = policy.get("properties") or {}
-        refs = _rego_references(props)
+        props = policy.get("properties")
+        reference_error = None
+        try:
+            if not isinstance(props, dict):
+                raise PublishError("Agent Controls returned invalid policy properties")
+            refs = _rego_references(props)
+        except PublishError as exc:
+            reference_error = str(exc)
+            props = props if isinstance(props, dict) else {}
+            refs = []
         items.append({"policy_name": name, "policy_id": policy["id"],
                       "version": allowed[name]["version"], "format": props.get("format"),
                       "provisioning_state": props.get("provisioningState"),
+                      "reference_error": reference_error,
                       "regos": [{"name": r, "id": rego_ids.get(r),
                                  "available": r in rego_ids,
                                  "associated": r in allowed[name]["modules"]} for r in refs]})
@@ -116,7 +137,7 @@ async def list_hosted(tenant: dict, agent: dict) -> dict:
 
 
 def _rego_references(properties: dict) -> list[str]:
-    refs = properties.get("acsRegos") or []
+    refs = properties.get("acsRegos", [])
     if not isinstance(refs, list) or any(
         not isinstance(r, dict) or not isinstance(r.get("regoName"), str) for r in refs
     ):
@@ -124,41 +145,77 @@ def _rego_references(properties: dict) -> list[str]:
     return [r["regoName"] for r in refs]
 
 
+async def fetch_hosted_raw(tenant: dict, agent: dict, name: str) -> dict:
+    """Read the selected policy and associated Rego response bodies without importing them."""
+    from app.azure_auth import arm_token
+
+    allowed = _hosted_scope(tenant, agent, name)
+    base = f"https://management.azure.com{_account(tenant)}"
+    api = f"api-version={settings.arm_api_version}"
+    token = await arm_token()
+    warnings, regos, seen = [], [], set()
+    async with httpx.AsyncClient(timeout=60) as client:
+        policy, policy_body = await _get_response(client, f"{base}/raiPolicies/{quote(name, safe='')}?{api}", token)
+        props = policy.get("properties")
+        try:
+            if not isinstance(props, dict):
+                raise PublishError("Agent Controls returned invalid policy properties")
+            refs = _rego_references(props)
+        except PublishError as exc:
+            warnings.append(str(exc))
+            refs = []
+        for rname in refs:
+            if rname in seen:
+                warnings.append(f"Duplicate Rego reference {rname}; fetched at most once")
+                continue
+            seen.add(rname)
+            if rname not in allowed["modules"]:
+                warnings.append(f"Rego {rname} is outside this saved version and was not fetched")
+                continue
+            try:
+                _, rego_body = await _get_response(client, f"{base}/raiRegos/{quote(rname, safe='')}?{api}", token)
+            except (PublishError, httpx.HTTPError) as exc:
+                warnings.append(f"Rego {rname} could not be fetched: {type(exc).__name__}: {exc}")
+                continue
+            regos.append({"name": rname, "body": rego_body})
+    return {"policy": policy_body, "regos": regos, "warnings": warnings}
+
+
 async def fetch_hosted(tenant: dict, agent: dict, name: str) -> dict:
     """Fetch artifacts into an unsaved draft, preserving their original local module names."""
     from app.azure_auth import arm_token
 
-    allowed = _resources(tenant, agent)
-    if name not in allowed:
-        raise KeyError("hosted policy is not associated with this agent's saved versions")
+    allowed = _hosted_scope(tenant, agent, name)
     account = _account(tenant)
     base = f"https://management.azure.com{account}"
     api = f"api-version={settings.arm_api_version}"
     token = await arm_token()
     async with httpx.AsyncClient(timeout=60) as client:
-        policy = await _get(client, f"{base}/raiPolicies/{quote(name, safe='')}?{api}", token)
-        props = policy.get("properties") or {}
-        if props.get("format") != "ACS" or not isinstance(props.get("acs"), dict):
+        policy, policy_body = await _get_response(client, f"{base}/raiPolicies/{quote(name, safe='')}?{api}", token)
+        props = policy.get("properties")
+        if not isinstance(props, dict) or props.get("format") != "ACS" or not isinstance(props.get("acs"), dict):
             raise PublishError("Only ACS policies can be imported into this editor")
         refs = _rego_references(props)
         if not refs:
             raise PublishError("The hosted policy has no Rego references")
-        modules, rego_ids = {}, []
+        modules, rego_ids, raw_regos = {}, [], []
         for rname in refs:
-            if rname not in allowed[name]["modules"]:
+            if rname not in allowed["modules"]:
                 raise PublishError("The hosted policy references a Rego outside this saved version")
-            rego = await _get(client, f"{base}/raiRegos/{quote(rname, safe='')}?{api}", token)
-            rp = rego.get("properties") or {}
-            if rp.get("encoding") != "None" or not isinstance(rp.get("rego"), str):
+            rego, rego_body = await _get_response(client, f"{base}/raiRegos/{quote(rname, safe='')}?{api}", token)
+            rp = rego.get("properties")
+            if not isinstance(rp, dict) or rp.get("encoding") != "None" or not isinstance(rp.get("rego"), str):
                 raise PublishError("Only unencoded Rego text can be imported into this editor")
-            module = allowed[name]["modules"][rname]
+            module = allowed["modules"][rname]
             if module in modules:
                 raise PublishError("The hosted policy contains duplicate Rego references")
             modules[module] = rp["rego"]
             rego_ids.append(f"{account}/raiRegos/{rname}")
+            raw_regos.append({"name": rname, "body": rego_body})
     return {"manifest": props["acs"], "modules": modules,
+            "raw": {"policy": policy_body, "regos": raw_regos, "warnings": []},
             "source": {"policy_name": name, "policy_id": f"{account}/raiPolicies/{name}",
-                       "version": allowed[name]["version"], "rego_ids": rego_ids,
+                       "version": allowed["version"], "rego_ids": rego_ids,
                        "fetched_at": time.time()}}
 
 

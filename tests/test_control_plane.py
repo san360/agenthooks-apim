@@ -173,11 +173,15 @@ def hosted_arm(monkeypatch):
                     f"https://management.azure.com{account}/raiRegos?api-version={settings.arm_api_version}&$skiptoken=next")
             return httpx.Response(200, json={"value": [], "nextLink": link})
         if kind == name:
-            return httpx.Response(200, json=data["policy"])
+            response = httpx.Response(200, json=data["policy"])
+            data["policy_body"] = response.text
+            return response
         if kind == rname:
             if data.get("missing_rego"):
                 return httpx.Response(404, text="Rego not found")
-            return httpx.Response(200, json=data["rego"])
+            response = httpx.Response(200, json=data["rego"])
+            data["rego_body"] = response.text
+            return response
         return httpx.Response(404, text="not found")
 
     original = httpx.AsyncClient
@@ -215,6 +219,10 @@ def test_hosted_import_returns_unsaved_artifacts_and_rejects_cross_agent(client,
     draft = response.json()
     assert draft["manifest"] == hosted_arm["version"]["manifest"]
     assert draft["modules"] == hosted_arm["version"]["modules"]
+    assert response.headers["cache-control"] == "no-store"
+    assert draft["raw"] == {"policy": hosted_arm["policy_body"],
+                            "regos": [{"name": hosted_arm["rego"]["name"], "body": hosted_arm["rego_body"]}],
+                            "warnings": []}
     assert draft["source"]["policy_id"] == hosted_arm["policy"]["id"]
     assert draft["source"]["rego_ids"] == [hosted_arm["rego"]["id"]]
     assert store.state == before
@@ -224,7 +232,69 @@ def test_hosted_import_returns_unsaved_artifacts_and_rejects_cross_agent(client,
     assert len(hosted_arm["requests"]) == 2  # rejected before making any ARM requests
 
 
-@pytest.mark.parametrize("change", ["foreign-rego", "encoding", "missing-rego", "non-acs", "arm-denied"])
+def test_hosted_raw_view_is_read_only_scoped_and_preserves_complete_responses(client, hosted_arm):
+    from app.store.store import store
+
+    hosted_arm["policy"]["systemData"] = {"createdBy": "synthetic", "createdAt": "2026-01-01T00:00:00Z",
+                                          "largeCounter": 9007199254740993}
+    hosted_arm["rego"]["etag"] = 'W/"synthetic"'
+    name = hosted_arm["policy"]["name"]
+    path = f"/api/tenants/contoso-retail/agents/support-agent/hosted-policies/{name}/raw"
+    before = copy.deepcopy(store.state)
+    assert client.get(path).status_code == 401
+    response = client.get(path, headers={"x-admin-key": "admin"})
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == {"policy": hosted_arm["policy_body"],
+                               "regos": [{"name": hosted_arm["rego"]["name"], "body": hosted_arm["rego_body"]}],
+                               "warnings": []}
+    assert json.loads(response.json()["policy"]) == hosted_arm["policy"]
+    assert "9007199254740993" in response.json()["policy"]
+    assert store.state == before
+    other = f"/api/tenants/fabrikam-finance/agents/treasury-agent/hosted-policies/{name}/raw"
+    assert client.get(other, headers={"x-admin-key": "admin"}).status_code == 404
+    assert len(hosted_arm["requests"]) == 2
+
+
+@pytest.mark.parametrize("change", ["foreign-rego", "encoding", "missing-rego", "non-acs",
+                                   "invalid-references", "invalid-properties"])
+def test_hosted_raw_view_preserves_policy_when_import_is_not_possible(client, hosted_arm, change):
+    props = hosted_arm["policy"]["properties"]
+    if change == "foreign-rego":
+        props["acsRegos"] = [{"regoName": "another-agent-rego"}]
+    elif change == "encoding":
+        hosted_arm["rego"]["properties"]["encoding"] = "Base64"
+    elif change == "missing-rego":
+        hosted_arm["missing_rego"] = True
+    elif change == "non-acs":
+        props["format"] = "ContentFilters"
+    elif change == "invalid-references":
+        props["acsRegos"] = "not-a-list"
+    else:
+        hosted_arm["policy"]["properties"] = "not-an-object"
+    name = hosted_arm["policy"]["name"]
+    path = f"/api/tenants/contoso-retail/agents/support-agent/hosted-policies/{name}/raw"
+    response = client.get(path, headers={"x-admin-key": "admin"})
+    assert response.status_code == 200
+    raw = response.json()
+    assert raw["policy"] == hosted_arm["policy_body"]
+    assert json.loads(raw["policy"]) == hosted_arm["policy"]
+    if change in {"foreign-rego", "missing-rego", "invalid-references", "invalid-properties"}:
+        assert raw["regos"] == []
+        assert raw["warnings"]
+    else:
+        assert raw["regos"] == [{"name": hosted_arm["rego"]["name"], "body": hosted_arm["rego_body"]}]
+        assert raw["warnings"] == []
+    if change in {"foreign-rego", "invalid-references", "invalid-properties"}:
+        assert len(hosted_arm["requests"]) == 1
+    if change in {"invalid-references", "invalid-properties"}:
+        listing = client.get(path.rsplit("/", 2)[0], headers={"x-admin-key": "admin"})
+        assert listing.status_code == 200
+        assert listing.json()["policies"][0]["reference_error"]
+
+
+@pytest.mark.parametrize("change", ["foreign-rego", "encoding", "missing-rego", "non-acs",
+                                   "invalid-properties", "arm-denied"])
 def test_hosted_import_reports_unusable_resources(client, hosted_arm, change):
     props = hosted_arm["policy"]["properties"]
     if change == "foreign-rego":
@@ -235,6 +305,8 @@ def test_hosted_import_reports_unusable_resources(client, hosted_arm, change):
         hosted_arm["missing_rego"] = True
     elif change == "non-acs":
         props["format"] = "ContentFilters"
+    elif change == "invalid-properties":
+        hosted_arm["policy"]["properties"] = "not-an-object"
     else:
         hosted_arm["failure"] = True
     path = f"/api/tenants/contoso-retail/agents/support-agent/hosted-policies/{hosted_arm['policy']['name']}"
