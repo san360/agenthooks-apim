@@ -70,6 +70,7 @@ resource logger 'Microsoft.ApiManagement/service/loggers@2023-09-01-preview' = {
 
 // Requests, dependencies (Unified Moderate, Foundry, MCP backend) and the per-point decision
 // traces (source "agent-controls") go to Application Insights, correlated with W3C trace context.
+// Metadata only: no headers or bodies, no client IP, and the subscription-key query parameter is hidden.
 resource diag 'Microsoft.ApiManagement/service/diagnostics@2023-09-01-preview' = {
   parent: apim
   name: 'applicationinsights'
@@ -78,7 +79,16 @@ resource diag 'Microsoft.ApiManagement/service/diagnostics@2023-09-01-preview' =
     alwaysLog: 'allErrors'
     httpCorrelationProtocol: 'W3C'
     verbosity: 'information'
+    logClientIp: false
     sampling: { samplingType: 'fixed', percentage: 100 }
+    frontend: {
+      request: { headers: [], body: { bytes: 0 }, dataMasking: { queryParams: [{ value: 'subscription-key', mode: 'Hide' }] } }
+      response: { headers: [], body: { bytes: 0 } }
+    }
+    backend: {
+      request: { headers: [], body: { bytes: 0 } }
+      response: { headers: [], body: { bytes: 0 } }
+    }
   }
 }
 

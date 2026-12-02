@@ -9,7 +9,7 @@
 | **APIM** (Consumption) | The data plane. Tenant products, agent invocation API, MCP tool API, and the shared `agent-controls-moderate` policy fragment that calls Unified Moderate with APIM's managed identity. |
 | **Foundry** (account + project, `gpt-4.1-nano`) | Runs the prompt agents. Each agent has one MCP tool whose project connection points at APIM. |
 | **Blob storage** (private endpoint) | Control plane state (tenants, agents, policy versions). |
-| **Application Insights / Log Analytics** | APIM traces (one per gateway decision), app telemetry, Foundry run correlation. |
+| **Application Insights / Log Analytics** | Metadata-only APIM traces (one per gateway decision) and app telemetry. The Monitoring tab reads its history with bounded queries (app identity, Reader role). |
 
 ## Policy lifecycle (control plane)
 
@@ -54,8 +54,76 @@ The fragment `infra/policies/moderate.xml` builds the Unified Moderate request:
 `sessionId`, `sequence` and an `extensions` JSON string (tenant, gateway, APIM request ID). It maps
 the response to `allow | deny | transform | error`, fails closed on any service error or
 inconsistent verdict, and treats `400 "does not govern requested source"` as `allow` with reason
-`not_governed`. Each decision is written as an APIM `trace` (source `agent-controls`) and posted
-one-way to the app's `/api/gateway/decisions` for the Monitoring tab.
+`not_governed`. Each decision is written as a metadata-only APIM `trace` (source `agent-controls`;
+no message text, non-slug reasons redacted), which the Monitoring tab reads from Application
+Insights, and posted one-way to the app's `/api/gateway/decisions` for the Playground feed.
+
+### Agent ↔ policy mapping
+
+A published policy is not attached to a Foundry agent, and the Foundry agent stores no policy
+reference. The binding lives only in APIM, per tenant:
+
+1. The app's store holds each agent's versions; the **active** version records the published
+   `raiPolicies` name (`hosted.policy_name`).
+2. `app/store/apim_sync.py` (`routing()`/`push()`) writes the named value
+   `agent-policies-<tenant>` = base64 of JSON like this (synthetic):
+
+   ```json
+   {"kb-agent":      {"p": "contoso-retail-kb-agent-v1-89ab4567",      "v": 1, "f": "contoso-retail-kb-agent"},
+    "support-agent": {"p": "contoso-retail-support-agent-v1-0123abcd", "v": 1, "f": "contoso-retail-support-agent"}}
+   ```
+
+   `p` is the `raiPolicies` name sent to Unified Moderate as `policyId`, `v` the version (copied into
+   decision records), `f` the Foundry agent name APIM invokes. Only agents whose active version is
+   published appear; others get 404.
+3. `product.xml` decodes the tenant's named value into `routing`; `agents-invoke.xml` (body `agent`)
+   and `mcp.xml` (path `/mcp/{agent}`) select the agent's entry as `route`; `moderate.xml` uses
+   `route.p`. Activating another version rewrites the named value; nothing else changes.
+
+   **Desired vs observed.** The app's store (`apim_sync.routing()`) is the *desired* mapping; APIM's
+   named value is what the gateway actually uses. They can differ briefly (failed write, reconcile not
+   yet run) or durably (missing ARM permission). `/api/coverage` reads the named value with a read-only
+   ARM GET (`apim_sync.current()`) and reports per agent `desired` (bool), `gateway` = `routed` (matches),
+   `differs` (other policy/version), `not_routed` (absent, 404) or `unknown` (not read: local run,
+   permission or error), and `gateway_route` (the observed entry). `/api/apim/routing` returns both maps
+   per tenant. The Tenants tab and the "routable" status card show app state only.
+
+   To inspect the live mapping: the Overview table, `/api/apim/routing`, or
+`az apim nv show -g <rg> --service-name <apim> --named-value-id agent-policies-<tenant>` and base64-decode
+the value.
+
+### What Agent Controls receives per call
+
+One `POST {endpoint}/contentsafety/content:unifiedModerate?api-version=2026-09-01-preview` per point,
+authenticated with APIM's managed identity. Synthetic examples:
+
+```jsonc
+// input — POST /agents/invoke {"agent":"support-agent","message":"Where is my order 1042?"}
+{"policyId": "contoso-retail-support-agent-v1-0123abcd", "source": "input",
+ "content": "Where is my order 1042?",
+ "context": {"agentId": "contoso-retail/support-agent",
+             "sessionId": "<previous_response_id, else the APIM request ID>", "sequence": 1,
+             "extensions": "{\"tenant_id\":\"contoso-retail\",\"gateway\":\"apim\",\"apim_request_id\":\"<id>\"}"}}
+
+// output — same request, after Foundry answers
+{"policyId": "…", "source": "output", "content": "<final answer text>",
+ "context": {"agentId": "contoso-retail/support-agent", "sessionId": "<same>", "sequence": 2, "extensions": "…"}}
+
+// pre_tool_call — Foundry calls POST /mcp/support-agent tools/call
+{"policyId": "…", "source": "pre_tool_call", "content": "{\"order_id\":\"1042\"}",
+ "toolName": "get_order_status", "toolCallId": "mcp-<APIM request ID>",
+ "context": {"agentId": "contoso-retail/support-agent", "sessionId": "<MCP request's APIM ID>", "sequence": 1, "extensions": "…"}}
+
+// post_tool_call — the tool result (text parts joined); skipped when the result has no text
+{"policyId": "…", "source": "post_tool_call", "content": "<tool result text>",
+ "toolName": "get_order_status", "toolCallId": "mcp-<APIM request ID>",
+ "toolArguments": "{\"order_id\":\"1042\"}", "toolResultIsError": false,
+ "context": {"agentId": "contoso-retail/support-agent", "sessionId": "<same MCP request ID>", "sequence": 2, "extensions": "…"}}
+```
+
+Not sent: subscription keys, the agent's instructions or model, earlier conversation turns, user
+identity. Tool calls arrive as separate MCP requests, so their `sessionId` is the MCP request's APIM
+ID and is not correlated with the invoke call. The tool names above are illustrative.
 
 ### Points not covered
 

@@ -41,6 +41,19 @@ def routing(tenant: dict) -> dict:
     return out
 
 
+def gateway_state(agent_id: str, desired: dict, observed: dict | None) -> str:
+    """Compare the app's desired route for one agent with the named value read from APIM.
+
+    unknown: APIM was not read (local run, no permission, error); routed: APIM matches the
+    desired entry; differs: APIM routes the agent to another policy/version; not_routed: absent.
+    """
+    if observed is None:
+        return "unknown"
+    if agent_id not in observed:
+        return "not_routed"
+    return "routed" if observed[agent_id] == desired.get(agent_id) else "differs"
+
+
 def encode(route: dict) -> str:
     return base64.b64encode(json.dumps(route, separators=(",", ":"), sort_keys=True).encode()).decode()
 

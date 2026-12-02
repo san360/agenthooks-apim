@@ -70,6 +70,8 @@ class Settings:
     appinsights_connection_string: str = field(
         default_factory=lambda: os.getenv("APPLICATIONINSIGHTS_CONNECTION_STRING", "")
     )
+    # Application Insights application id, used to read durable Monitoring history (query API).
+    appinsights_app_id: str = field(default_factory=lambda: os.getenv("APPLICATIONINSIGHTS_APP_ID", ""))
 
     @property
     def apim_tenant_keys(self) -> dict[str, str]:

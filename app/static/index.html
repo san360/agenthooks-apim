@@ -61,13 +61,25 @@
       <div id="pointsInfo" class="points"></div>
     </div>
     <div class="panel">
-      <h2>Live policy per agent <small>✓ the active version checks this point · – not bound</small></h2>
+      <h2>Active policy per agent <small>✓ the active version checks this point · – not bound · APIM column is read from the named value</small></h2>
       <div class="scroll"><table id="coverage"></table></div>
     </div>
   </section>
 
   <!-- POLICIES -->
   <section id="policies" class="tab">
+    <div class="panel help">
+      <h2>Where are policies stored? Are they bound to an agent?</h2>
+      <p>Published manifests (<span class="mono">raiPolicies</span>) and rules (<span class="mono">raiRegos</span>)
+        are ARM resources under the <b>Content Safety account</b>, not inside a Foundry agent.
+        They are <b>not intrinsically attached to an agent</b>. This demo names resources by tenant, agent,
+        version and content digest; APIM's <span class="mono">agent-policies-&lt;tenant&gt;</span> named value
+        binds the selected policy to that agent's gateway route.</p>
+      <p><b>Templates</b> are local starter manifest/Rego files shipped with this app, not stored Azure policies.
+        Loading a template or fetching from Azure only fills an unsaved editor draft.
+        <b>Save as new version</b> persists a draft in the app's store (Blob when deployed, local file otherwise).
+        <b>Push / Publish</b> uploads a saved version; <b>Activate</b> also updates APIM's mapping.</p>
+    </div>
     <details class="panel help">
       <summary>Policy lifecycle: author → validate → save version → activate (publish + APIM)</summary>
       <ol class="steps">
@@ -83,8 +95,38 @@
         <li><b>Publish</b> alone uploads a draft to Agent Controls without making it live (useful to check the ARM side compiles it).</li>
       </ol>
     </details>
+    <details class="panel help">
+      <summary>Agent ↔ policy mapping, and what APIM sends to Agent Controls on each call</summary>
+      <p><b>Mapping.</b> The only live link between an agent and its policy is the APIM named value
+        <span class="mono">agent-policies-&lt;tenant&gt;</span> (base64 JSON), written by this app when a version is activated.
+        The tenant's product policy decodes it; the API policy looks up the agent and passes its policy name to Agent Controls.
+        An agent missing from it gets 404. Example (synthetic, decoded):</p>
+      <pre class="result">{"support-agent": {"p": "contoso-retail-support-agent-v1-0123abcd", "v": 1, "f": "contoso-retail-support-agent"}}</pre>
+      <p><span class="mono">p</span> = <span class="mono">raiPolicies</span> name sent as <span class="mono">policyId</span>,
+        <span class="mono">v</span> = version (for decision records), <span class="mono">f</span> = Foundry agent name APIM invokes.
+        The Foundry agent itself stores no policy reference.</p>
+      <p><b>Desired vs observed.</b> The app's store is the <i>desired</i> mapping (active + published version).
+        Only the named value in APIM is what the gateway uses. The Overview table reads it (read-only) and shows
+        <i>routed</i>, <i>differs</i>, <i>not routed</i> or <i>unknown</i> when it could not be read, e.g. a local run.</p>
+      <p><b>Payload.</b> For each point APIM POSTs one <span class="mono">content:unifiedModerate</span> request (APIM managed identity).
+        Example for <b>input</b> (synthetic):</p>
+      <pre class="result">{"policyId": "contoso-retail-support-agent-v1-0123abcd", "source": "input",
+ "content": "Where is my order 1042?",
+ "context": {"agentId": "contoso-retail/support-agent", "sessionId": "&lt;previous_response_id or APIM request ID&gt;",
+             "sequence": 1, "extensions": "{\"tenant_id\":\"contoso-retail\",\"gateway\":\"apim\",\"apim_request_id\":\"…\"}"}}</pre>
+      <table>
+        <tr><th>Point</th><th><span class="mono">content</span></th><th>Extra fields</th></tr>
+        <tr><td>input</td><td>the user <span class="mono">message</span></td><td>–</td></tr>
+        <tr><td>output</td><td>the agent's final answer text</td><td>–</td></tr>
+        <tr><td>pre_tool_call</td><td>the tool arguments as JSON</td><td><span class="mono">toolName</span>, <span class="mono">toolCallId</span></td></tr>
+        <tr><td>post_tool_call</td><td>the tool result text</td><td><span class="mono">toolName</span>, <span class="mono">toolCallId</span>, <span class="mono">toolArguments</span>, <span class="mono">toolResultIsError</span></td></tr>
+      </table>
+      <p><b>Not sent:</b> subscription keys, the agent's instructions, earlier conversation turns, or user identity.
+        Tool-call requests use the MCP request's APIM ID as <span class="mono">sessionId</span>, so they are not
+        linked to the invoke call's session.</p>
+    </details>
     <div class="row">
-      <label title="Policies are per agent. The tenant prefix shows which APIM product the agent belongs to.">Agent <select id="polAgent"></select></label>
+      <label title="The demo's saved policy versions and APIM binding are scoped to this tenant and agent.">Agent <select id="polAgent"></select></label>
       <label title="Starting points shipped with the demo. Loading one only fills the editor.">Template <select id="polTemplate"></select></label>
       <button id="loadTemplate" class="ghost">Load template into editor</button>
       <span class="spacer"></span>
@@ -92,6 +134,16 @@
       <input id="versionNote" placeholder="version note" class="note">
       <button id="saveVersion" class="primary" title="Save the editor content as a new draft version">Save as new version</button>
     </div>
+    <div class="panel">
+      <h2>Fetch published policies from Azure</h2>
+      <p class="muted small">Lists only Content Safety resources associated with the selected agent's saved versions.
+        Unassociated and other agents' policies are excluded. Import reads the manifest and referenced Rego into
+        the editor; it does not save, activate, publish or update APIM.</p>
+      <button id="fetchPolicies">Fetch / refresh Azure list</button>
+      <div id="hostedInfo" class="muted small" role="status">Choose Fetch to read Azure.</div>
+      <div class="scroll"><table id="hostedPolicies"></table></div>
+    </div>
+    <div id="policyReceipt" class="panel hidden" role="status"></div>
     <div class="split">
       <div class="panel">
         <h2>Versions <small>the active version is what APIM enforces</small></h2>
@@ -107,6 +159,7 @@
       </div>
       <div class="panel">
         <h2>Policy editor <small>Agent Control Specification manifest + Rego, exactly what is published</small></h2>
+        <p id="draftSource" class="muted small" role="status"></p>
         <div class="editor-tabs" id="editorTabs"></div>
         <textarea id="editor" spellcheck="false"></textarea>
         <div id="validation" class="validation"></div>
@@ -127,6 +180,7 @@
             <option value="invalid">invalid key</option></select></label>
         <label class="inline" title="Continue the conversation with the previous response (previous_response_id)."><input type="checkbox" id="runContinue"> continue conversation</label>
       </div>
+      <p class="muted small"><b>Try a question</b> - click a suggestion to fill the message, then Send via APIM.</p>
       <div class="presets" id="presets"></div>
       <div class="row">
         <textarea id="runMessage" rows="3" placeholder="Ask the agent…"></textarea>
@@ -150,20 +204,33 @@
 
   <!-- MONITORING -->
   <section id="monitor" class="tab">
-    <p class="muted small help-line">Every decision APIM takes is sent here (recent, in memory) and to Application Insights as a
-      trace with source <span class="mono">agent-controls</span>, correlated with the request. Durable queries: <span class="mono">docs/monitoring.kql</span>.</p>
+    <p class="muted small help-line">Decisions APIM recorded in Application Insights (trace source <span class="mono">agent-controls</span>),
+      read with the app's managed identity. Only metadata is shown; message text is never read back. More queries:
+      <span class="mono">docs/monitoring.kql</span>.</p>
     <div class="row">
+      <label>Window <select id="monWindow"><option value="1h">last hour</option><option value="24h" selected>last 24 hours</option>
+        <option value="7d">last 7 days</option><option value="30d">last 30 days</option></select></label>
       <label>Tenant <select id="monTenant"><option value="">all tenants</option></select></label>
+      <label>Agent <select id="monAgent"><option value="">all agents</option></select></label>
       <label>Point <select id="monPoint"><option value="">all points</option></select></label>
       <label>Decision <select id="monDecision"><option value="">any</option><option>allow</option>
         <option>deny</option><option>transform</option><option>error</option></select></label>
       <button id="monRefresh">Refresh</button>
-      <label class="inline"><input type="checkbox" id="monAuto"> auto-refresh</label>
+      <label class="inline"><input type="checkbox" id="monAuto"> auto-refresh (60 s)</label>
     </div>
+    <div class="muted small mono" id="monSource"></div>
+    <div id="monBanners"></div>
     <div class="grid cards" id="statCards"></div>
     <div class="panel"><h2>Decisions by point</h2><div id="byPoint"></div></div>
     <div class="panel"><h2>Gateway decisions</h2>
       <div class="scroll"><table id="decisionsTable"></table></div></div>
+    <div class="panel" id="monTracePanel" hidden><h2>Trace <span class="mono small" id="monTraceId"></span>
+      <button id="monTraceClose" class="small">close</button></h2><div id="monTrace"></div></div>
+    <p class="muted small">Exact correlation means the decision's parent is the APIM request that evaluated it. Foundry and
+      Content Safety internal spans are not exported, so a trace shows only what APIM observed: its requests, its calls to
+      Agent Controls, Foundry and the control plane, and its decisions. MCP calls without a propagated trace context appear as
+      separate traces. Records written before message redaction may still contain message text in Application Insights; they
+      are not deleted (retention applies) and are never displayed here.</p>
   </section>
 
   <!-- TENANTS -->

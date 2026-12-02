@@ -17,6 +17,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
+from azure.core.exceptions import AzureError
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -28,7 +29,7 @@ from app.telemetry import setup_telemetry
 
 setup_telemetry()
 
-from app import gateway_feed  # noqa: E402
+from app import gateway_feed, monitoring_history  # noqa: E402
 from app.agent import foundry  # noqa: E402
 from app.agent.tools import TOOL_SCHEMAS  # noqa: E402
 from app.hooks.points import DESCRIPTIONS, ENFORCED_AT, NOT_COVERED, POINTS, TARGETS, validate_manifest  # noqa: E402
@@ -144,6 +145,7 @@ async def config():
         "apim_sync": apim_sync.enabled(),
         "deployed": settings.bootstrap_on_startup,
         "appinsights": bool(settings.appinsights_connection_string),
+        "appinsights_history": monitoring_history.enabled(),
         "admin_key_required": bool(settings.admin_key),
         "points": [{"id": p, "target": TARGETS[p][0], "kind": TARGETS[p][1], "description": DESCRIPTIONS[p],
                     "enforced_at": ENFORCED_AT[p]} for p in POINTS],
@@ -209,6 +211,26 @@ async def foundry_agents():
 
 
 # ---------------------------------------------------------------- policies
+@app.get("/api/tenants/{tid}/agents/{aid}/hosted-policies", dependencies=[Depends(admin)])
+async def hosted_policies(tid: str, aid: str):
+    t, a = _404(lambda: (store.tenant(tid), store.agent(tid, aid)))
+    try:
+        return await publisher.list_hosted(t, a)
+    except (publisher.PublishError, httpx.HTTPError, AzureError) as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+@app.get("/api/tenants/{tid}/agents/{aid}/hosted-policies/{name}", dependencies=[Depends(admin)])
+async def fetch_hosted_policy(tid: str, aid: str, name: str):
+    t, a = _404(lambda: (store.tenant(tid), store.agent(tid, aid)))
+    try:
+        return await publisher.fetch_hosted(t, a, name)
+    except KeyError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except (publisher.PublishError, httpx.HTTPError, AzureError) as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
 @app.get("/api/templates", dependencies=[Depends(admin)])
 async def templates():
     return list_templates()
@@ -284,9 +306,15 @@ async def publish(tid: str, aid: str, ver: int):
 
 @app.get("/api/coverage", dependencies=[Depends(admin)])
 async def coverage():
+    """Active policy per agent. `desired` comes from this app's store; `gateway` is what the APIM
+    named value actually contains (read-only ARM GET), or `unknown` when it could not be read."""
     rows = []
     for t in store.tenants():
         route = apim_sync.routing(t)
+        try:
+            observed = await apim_sync.current(t["id"])
+        except Exception:
+            observed = None
         for a in t["agents"]:
             pol = store.active_policy(t["id"], a["id"])
             m = (pol or {}).get("manifest", {})
@@ -294,7 +322,10 @@ async def coverage():
             rows.append({
                 "tenant": t["id"], "agent": a["id"], "version": (pol or {}).get("version"),
                 "policy": ((pol or {}).get("hosted") or {}).get("policy_name"),
-                "live": a["id"] in route, "foundry": bool(a.get("foundry")),
+                "desired": a["id"] in route,
+                "gateway": apim_sync.gateway_state(a["id"], route, observed),
+                "gateway_route": (observed or {}).get(a["id"]),
+                "foundry": bool(a.get("foundry")),
                 "points": {p: ({"bound": True, "annotators": list((ips[p].get("annotations") or {}).keys())}
                                if p in ips else {"bound": False}) for p in POINTS},
             })
@@ -320,6 +351,37 @@ async def reconcile_now():
     if not settings.bootstrap_on_startup:
         raise HTTPException(409, "reconcile runs in the deployed app only")
     return await apim_sync.reconcile(store)
+
+
+# ---------------------------------------------------------------- durable monitoring (Application Insights)
+def _history_error(exc: monitoring_history.HistoryError) -> JSONResponse:
+    log.warning("monitoring history query failed: %s", exc.code)
+    status = 503 if exc.code == "not_configured" else 502
+    return JSONResponse({"status": "error", "source": "application_insights", "error": exc.to_dict()}, status)
+
+
+@app.get("/api/monitoring/history", dependencies=[Depends(admin)])
+async def monitoring_history_rows(window: str = "24h", tenant: str | None = None, agent: str | None = None,
+                                  point: str | None = None, decision: str | None = None, limit: int = 200):
+    """Gateway decisions from Application Insights. Never falls back to the in-memory feed."""
+    try:
+        f = monitoring_history.validate_filters(window, tenant, agent, point, decision, limit)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    try:
+        return await monitoring_history.history(f)
+    except monitoring_history.HistoryError as exc:
+        return _history_error(exc)
+
+
+@app.get("/api/monitoring/trace/{operation_id}", dependencies=[Depends(admin)])
+async def monitoring_trace(operation_id: str):
+    if not monitoring_history.valid_operation(operation_id):
+        raise HTTPException(400, "operation_id must be a 32-character lowercase hex trace id")
+    try:
+        return await monitoring_history.trace(operation_id)
+    except monitoring_history.HistoryError as exc:
+        return _history_error(exc)
 
 
 # ---------------------------------------------------------------- data plane (through APIM)

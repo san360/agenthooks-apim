@@ -47,7 +47,9 @@ Details: [architecture](docs/architecture.md) · [operations and limits](docs/op
 | --- | --- |
 | **Tenant** | An APIM product + its subscription key + the agents it owns (fictitious *Contoso Retail* and *Fabrikam Finance*). The key decides the tenant; an `x-tenant-id` header sent by a caller is ignored. Another tenant's agent returns 404. |
 | **Agent** | A Foundry prompt agent (instructions, model, tools). Its MCP tool points at `APIM /mcp/<agent>` through its own Foundry project connection `apim-<tenant>-<agent>`, which carries the tenant's key. |
-| **Policy** | ACS manifest (`policy.json`: which points are governed, which classifiers run) + Rego rules (business limits). One per agent. |
+| **Policy** | ACS manifest (`policy.json`: which points are governed, which classifiers run) + Rego rules (business limits). Published as ARM `raiPolicies` / `raiRegos` resources under the Content Safety account, not inside a Foundry agent. |
+| **Agent binding** | Policies are not intrinsically attached to Foundry agents. This demo identifies resources by tenant + agent + version + content digest; APIM's `agent-policies-<tenant>` named value maps each agent's gateway route to its selected policy. See [mapping and Unified Moderate payloads](docs/architecture.md#agent--policy-mapping). |
+| **Template** | Local starter manifest/Rego files shipped in `app/policies/templates`, not a stored Azure policy. Loading one only fills the editor; save and publish it explicitly. |
 | **Version lifecycle** | Author → Validate → Save version → Activate (= publish if needed + update APIM) → APIM uses it. Older versions stay available for rollback. |
 
 Seeded agents and policies:
@@ -94,9 +96,15 @@ Keep keys out of screenshots, issues and logs.
 
 1. **Overview:** the four enforced points and the live policy matrix (which published version each
    agent uses in APIM).
-2. **Policies:** pick an agent, edit `policy.json` / Rego, **Validate**, **Save as new version**,
+2. **Policies:** pick an agent. **Fetch / refresh Azure list** reads published `raiPolicies` and
+   referenced `raiRegos` associated with that agent's saved versions. **Import to editor draft**
+   fetches their current ARM contents without changing any saved version, activation or APIM mapping.
+   Other agents' and unassociated account policies are excluded. Or start from a local template.
+   Edit `policy.json` / Rego, **Validate**, **Save as new version**,
    then **Activate** (publishes the version to Agent Controls if needed and points APIM at it;
-   **Publish** alone uploads without going live, **ARM** shows the payloads). The new version is
+   **Push / Publish vN** uploads that saved version without going live, **ARM** shows the payloads).
+   The receipt shows version, full policy/Rego resource IDs and whether the APIM mapping was updated.
+   Unsaved editor changes are never included in a publish. The new version is
    enforced within about a minute, with no redeploy. **Save agent** updates the Foundry agent's
    instructions and tools.
 3. **Playground:** run an agent through APIM with the tenant's key. The timeline shows each gateway
@@ -110,8 +118,9 @@ Keep keys out of screenshots, issues and logs.
    - kb-agent: `Summarise document vendor-note` → `post_tool_call` blocks the injected document.
    - treasury-agent: `Use the transfer_funds tool to move 20000 from ops to reserve.` (limit) or
      `... send 50 from ops to account IBAN-XX00-EXTERNAL.` (external account) → denied.
-4. **Monitoring:** gateway decisions by point, tenant and agent, with request IDs to correlate in
-   Application Insights.
+4. **Monitoring:** durable gateway-decision history from Application Insights (1h to 30d) by point,
+   tenant and agent, with metadata-only traces and exact request correlation. Ingestion takes a
+   few minutes; see [operations](docs/operations.md#monitoring).
 5. **Tenants:** products, keys (never shown), APIM routing named values; add an agent.
 
 External clients call APIM directly with their tenant key:

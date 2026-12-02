@@ -27,15 +27,76 @@ endpoints, resource IDs, the tenant keys, `DEPLOYED_APP_URL` and the deployed ad
   routing is left to the deployed app. A banner in the UI says so.
 - The Playground still calls the deployed APIM; Monitoring reads decisions from the deployed app.
 
+## Policy storage, fetch and push
+
+There are three distinct locations:
+
+- **Starter templates:** local manifest/Rego files shipped with the app in `app/policies/templates`.
+  They are not Azure policies and have no active/published status.
+- **Saved versions:** immutable artifact snapshots in the app's state document (private Blob in
+  Azure, `.data/state.json` locally). Draft versions do not change the gateway.
+- **Published resources:** `raiPolicies` (ACS manifest and Rego references) and `raiRegos` (rules)
+  under the Content Safety account. ARM uses the same API version for list, get and publish.
+
+These resources have no intrinsic Foundry-agent attachment. The demo's tenant/agent/version/digest
+names establish ownership in its store; the APIM named value `agent-policies-<tenant>` binds a
+published policy to an agent's gateway route. Sharing the Content Safety account does not make
+another agent's policies eligible for import.
+
+In Policies, **Fetch / refresh Azure list** lists account resources, follows ARM pagination, and
+returns only exact resource names associated with the selected agent's saved versions (including
+recorded legacy published names). It is not an account-wide or cross-agent importer: orphan
+resources with no saved-version association are intentionally excluded. **Import to editor draft**
+GETs the manifest and its associated unencoded Rego modules. Missing resources, access failures,
+unsupported formats/encodings or references outside the saved version produce an explicit error.
+Nothing is saved or activated by fetching; existing versions and gateway routing are unchanged.
+
+After import, **Validate**, then **Save as new version**. **Push / Publish vN** uploads the saved
+artifacts to new content-addressed resources (or republishes idempotently), not unsaved editor text.
+For an inactive version, it does not change APIM. **Activate** publishes if needed and updates the
+agent mapping; activating a previously published version is the rollback flow. Publishing an
+already active version also synchronizes its APIM mapping. Receipts show the saved version,
+policy/Rego resource IDs and APIM result separately. An APIM failure is not a successful live
+activation: the store records the desired version and reconciliation retries the mapping.
+Allow about a minute for Azure propagation. No resource is deleted.
+
+The admin-protected read endpoints are
+`GET /api/tenants/{tenant}/agents/{agent}/hosted-policies` and
+`GET /api/tenants/{tenant}/agents/{agent}/hosted-policies/{policyName}`.
+
 ## Monitoring
 
-- APIM writes one `trace` per gateway decision (source `agent-controls`) to Application Insights;
-  the message is the decision JSON (point, decision, reason, tenant, agent, policy, version,
-  latency_ms, tool, request_id, api). `operation_Id` correlates it with the APIM request and the
-  Foundry run. See [monitoring.kql](monitoring.kql).
-- APIM also posts each decision (fire-and-forget) to the app, which keeps the most recent ones in
-  memory for the Monitoring tab. That list resets on restart; App Insights is the durable record
-  (ingestion takes a few minutes).
+- APIM writes one `trace` per gateway decision (source `agent-controls`) to Application Insights.
+  The message is metadata-only decision JSON (point, decision, reason, tenant, agent, policy,
+  version, latency_ms, tool, request_id, api): the Agent Controls `message` text is removed and
+  a `reason` that is not a short slug is written as `redacted`. Enforcement responses are
+  unchanged. See [monitoring.kql](monitoring.kql).
+- The APIM diagnostic logs no client IP, no headers and no bodies, and masks the
+  `subscription-key` query parameter. App Insights keeps IP masking on.
+- **Monitoring tab = Application Insights history.** The app runs fixed, bounded KQL queries
+  (window 1h / 24h / 7d / 30d, allowlisted filters, at most 500 rows) through the App Insights
+  query API with its managed identity. It needs `APPLICATIONINSIGHTS_APP_ID` and the **Reader**
+  role on the App Insights component (granted to the app identity by `infra/modules/roles.bicep`;
+  a local run needs the developer to have Reader too). The admin-protected endpoints are
+  `GET /api/monitoring/history` and `GET /api/monitoring/trace/{operation_id}`; they return only
+  allowlisted fields, never message text, hosts or IPs.
+- States are explicit: `empty`, `stale` (newest record older than 15 minutes; ingestion takes a
+  few minutes), `truncated`, `partial` (one query failed) and errors (`not_configured`,
+  `forbidden`, `throttled`, `timeout`, `query_rejected`, `unavailable`). There is no fallback to
+  the in-memory feed.
+- Correlation is shown as **exact** only when a decision's parent id equals an APIM request id
+  in the same operation; otherwise it is **unlinked**. Foundry and Content Safety do not export
+  spans here, and MCP calls Foundry makes without propagating `traceparent` start their own
+  operation, so a run's tool calls are not always in the same trace.
+- APIM still posts each decision (fire-and-forget) to the app's in-memory feed, which the
+  Playground and `/api/stats` use. It resets on restart.
+- Records written before this change may contain message text or unmasked IPs. They are not
+  deleted or rewritten and age out with the workspace retention (30 days); the Monitoring tab does
+  not display those fields.
+- Foundry project-wide tracing and Content Safety diagnostic settings stay off because their
+  content capture cannot yet be guaranteed metadata-only. The app sets
+  `AZURE_TRACING_GEN_AI_CONTENT_RECORDING_ENABLED=false` and
+  `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=false`.
 - Suggested alerts: `error` decisions (Agent Controls unavailable), deny-rate spikes per tenant,
   p95 `latency_ms`, publish failures in app logs.
 
