@@ -17,6 +17,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
+from azure.core.exceptions import AzureError
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -209,6 +210,26 @@ async def foundry_agents():
 
 
 # ---------------------------------------------------------------- policies
+@app.get("/api/tenants/{tid}/agents/{aid}/hosted-policies", dependencies=[Depends(admin)])
+async def hosted_policies(tid: str, aid: str):
+    t, a = _404(lambda: (store.tenant(tid), store.agent(tid, aid)))
+    try:
+        return await publisher.list_hosted(t, a)
+    except (publisher.PublishError, httpx.HTTPError, AzureError) as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+@app.get("/api/tenants/{tid}/agents/{aid}/hosted-policies/{name}", dependencies=[Depends(admin)])
+async def fetch_hosted_policy(tid: str, aid: str, name: str):
+    t, a = _404(lambda: (store.tenant(tid), store.agent(tid, aid)))
+    try:
+        return await publisher.fetch_hosted(t, a, name)
+    except KeyError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except (publisher.PublishError, httpx.HTTPError, AzureError) as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
 @app.get("/api/templates", dependencies=[Depends(admin)])
 async def templates():
     return list_templates()

@@ -27,6 +27,43 @@ endpoints, resource IDs, the tenant keys, `DEPLOYED_APP_URL` and the deployed ad
   routing is left to the deployed app. A banner in the UI says so.
 - The Playground still calls the deployed APIM; Monitoring reads decisions from the deployed app.
 
+## Policy storage, fetch and push
+
+There are three distinct locations:
+
+- **Starter templates:** local manifest/Rego files shipped with the app in `app/policies/templates`.
+  They are not Azure policies and have no active/published status.
+- **Saved versions:** immutable artifact snapshots in the app's state document (private Blob in
+  Azure, `.data/state.json` locally). Draft versions do not change the gateway.
+- **Published resources:** `raiPolicies` (ACS manifest and Rego references) and `raiRegos` (rules)
+  under the Content Safety account. ARM uses the same API version for list, get and publish.
+
+These resources have no intrinsic Foundry-agent attachment. The demo's tenant/agent/version/digest
+names establish ownership in its store; the APIM named value `agent-policies-<tenant>` binds a
+published policy to an agent's gateway route. Sharing the Content Safety account does not make
+another agent's policies eligible for import.
+
+In Policies, **Fetch / refresh Azure list** lists account resources, follows ARM pagination, and
+returns only exact resource names associated with the selected agent's saved versions (including
+recorded legacy published names). It is not an account-wide or cross-agent importer: orphan
+resources with no saved-version association are intentionally excluded. **Import to editor draft**
+GETs the manifest and its associated unencoded Rego modules. Missing resources, access failures,
+unsupported formats/encodings or references outside the saved version produce an explicit error.
+Nothing is saved or activated by fetching; existing versions and gateway routing are unchanged.
+
+After import, **Validate**, then **Save as new version**. **Push / Publish vN** uploads the saved
+artifacts to new content-addressed resources (or republishes idempotently), not unsaved editor text.
+For an inactive version, it does not change APIM. **Activate** publishes if needed and updates the
+agent mapping; activating a previously published version is the rollback flow. Publishing an
+already active version also synchronizes its APIM mapping. Receipts show the saved version,
+policy/Rego resource IDs and APIM result separately. An APIM failure is not a successful live
+activation: the store records the desired version and reconciliation retries the mapping.
+Allow about a minute for Azure propagation. No resource is deleted.
+
+The admin-protected read endpoints are
+`GET /api/tenants/{tenant}/agents/{agent}/hosted-policies` and
+`GET /api/tenants/{tenant}/agents/{agent}/hosted-policies/{policyName}`.
+
 ## Monitoring
 
 - APIM writes one `trace` per gateway decision (source `agent-controls`) to Application Insights;
