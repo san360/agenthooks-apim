@@ -281,3 +281,48 @@ def test_apim_trace_and_diagnostic_are_metadata_only():
     bicep = (ROOT / "infra/modules/apim.bicep").read_text()
     diag = bicep[bicep.index("resource diag"):]
     assert "logClientIp: false" in diag and "'subscription-key'" in diag and "bytes: 0" in diag
+
+
+def _blank_policy_expressions(text: str) -> str:
+    """Replace @(...)/@{...} policy expressions, which rawxml keeps unescaped, with a token."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        if text[i] == "@" and i + 1 < n and text[i + 1] in "({":
+            open_ch = text[i + 1]
+            close_ch = ")" if open_ch == "(" else "}"
+            depth, j = 0, i + 1
+            while j < n:
+                ch = text[j]
+                if ch == '"':
+                    j += 1
+                    while j < n and text[j] != '"':
+                        j += 2 if text[j] == "\\" else 1
+                elif ch == "'":
+                    j += 3 if text[j + 1] != "\\" else 4
+                    continue
+                elif ch == "/" and text[j + 1] == "/":
+                    j = text.index("\n", j)
+                    continue
+                elif ch == open_ch:
+                    depth += 1
+                elif ch == close_ch:
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            out.append("EXPR")
+            i = j + 1
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+@pytest.mark.parametrize("name", ["moderate.xml"])
+def test_rawxml_fragment_is_well_formed_outside_expressions(name):
+    import xml.etree.ElementTree as ET
+
+    body = _blank_policy_expressions((ROOT / "infra/policies" / name).read_text(encoding="utf-8"))
+    root = ET.fromstring("<fragment>" + body + "</fragment>")
+    trace = root.find(".//trace[@source='agent-controls']")
+    assert trace is not None and trace.find("message") is not None
