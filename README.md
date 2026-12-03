@@ -41,6 +41,8 @@ the four sources above. If Agent Controls fails or returns an unusable verdict, 
 **Diagrams:** [architecture, policy flow and tenant isolation](docs/apim-policies.md#diagram-gallery)
 (editable draw.io sources plus PNG/SVG exports).
 
+**Sample data:** [annotated requests, moderation verdicts and agent/tool responses](docs/apim-policies.md#sample-data-end-to-end-payload-walkthrough).
+
 Details: [architecture](docs/architecture.md) · [APIM policy execution and scopes](docs/apim-policies.md) · [operations and limits](docs/operations.md) ·
 [monitoring queries](docs/monitoring.kql).
 

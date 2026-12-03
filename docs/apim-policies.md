@@ -13,6 +13,10 @@ hooks. No cloud changes are required to read, edit or render these diagrams.
 | Invocation and MCP policy flow | [draw.io](diagrams/policy-flow.drawio) | [SVG](diagrams/policy-flow.svg) | [PNG](diagrams/policy-flow.png) |
 | Policy scopes and tenant isolation | [draw.io](diagrams/scopes-and-tenancy.drawio) | [SVG](diagrams/scopes-and-tenancy.svg) | [PNG](diagrams/scopes-and-tenancy.png) |
 
+For concrete data at every boundary, see the [annotated payload walkthrough](#sample-data-end-to-end-payload-walkthrough):
+requests to Unified Moderate, its verdicts, MCP tool results, the Foundry response
+and the final client envelope.
+
 ### 1. Architecture
 
 ![Architecture: Container App, APIM gateway, Foundry agents, MCP server, hosted Agent Controls and monitoring](diagrams/architecture.png)
@@ -272,6 +276,584 @@ and the authentication/connection implementations cited above.
 Do not confuse management-plane permissions with the APIM product key.
 Shared app, state, Foundry project and gateway identity make this a
 **gateway-isolation demonstration**, not a production multi-tenant design.
+
+## Sample data: end-to-end payload walkthrough
+
+**All examples below are synthetic, not captured Azure traffic.** They illustrate
+the fields this gateway sends or reads, not complete Foundry or Unified Moderate
+response schemas. HTTP headers carrying keys, secrets and tokens are omitted.
+`invoke-example`, `mcp-example` and `mcp-deny-example` stand for different real
+APIM request IDs; `resp-example` stands for a Foundry response ID. Policy names,
+latencies, usage counts, contact fields and verdicts are illustrative.
+Actual verdicts depend on the active hosted policy and service annotations.
+
+The main scenario is: ask about order `1002`, allow the lookup, mask contact
+fields in its result, then allow the final answer. The
+[flow diagram](#2-how-the-gateway-knows-pre-tool-versus-post-tool) shows the
+same sequence. A separate refund example demonstrates a deny.
+
+### A. Tenant routing and the caller's request
+
+After the tenant's product key has selected `contoso-retail`, assume the decoded
+`agent-policies-<tenant>` named value contains:
+
+```json
+{
+  "support-agent": {
+    "p": "contoso-retail-support-agent-v1-0123abcd",
+    "v": 1,
+    "f": "contoso-retail-support-agent"
+  }
+}
+```
+
+The caller sends `POST /agents/invoke`:
+
+```json
+{
+  "agent": "support-agent",
+  "message": "Where is order 1002?"
+}
+```
+
+| What APIM dissects | Result | Used for |
+| --- | --- | --- |
+| Product policy, not a body/header tenant field | `tenant = contoso-retail` | Select tenant routing |
+| Request `agent` | `support-agent` | Select `routing["support-agent"]` as `route` |
+| `route.p` / `route.v` / `route.f` | Hosted policy / version 1 / Foundry agent | Moderation / decision metadata / backend routing |
+| Request `message` | `Where is order 1002?` | Input moderation content |
+| Absent `previous_response_id` | `session = invoke-example` | Invoke evaluation context |
+
+A nonempty `previous_response_id` would instead become both the invoke's
+`sessionId` and a field forwarded to Foundry. It does not become the MCP
+request's session ID. Source:
+[`product.xml:5-11`](../infra/policies/product.xml#L5-L11),
+[`agents-invoke.xml:29-50`](../infra/policies/agents-invoke.xml#L29-L50).
+
+### B. Input: what APIM sends to Unified Moderate
+
+The fragment sends `POST` to the configured Content Safety endpoint's
+`/contentsafety/content:unifiedModerate?api-version=2026-09-01-preview`,
+authenticated with APIM's managed identity:
+
+```json
+{
+  "policyId": "contoso-retail-support-agent-v1-0123abcd",
+  "source": "input",
+  "content": "Where is order 1002?",
+  "context": {
+    "agentId": "contoso-retail/support-agent",
+    "sessionId": "invoke-example",
+    "sequence": 1,
+    "extensions": "{\"tenant_id\":\"contoso-retail\",\"gateway\":\"apim\",\"apim_request_id\":\"invoke-example\"}"
+  }
+}
+```
+
+`content` is a string, not the original invoke body. `context.extensions` is
+also a **JSON-encoded string**, not an object. There are no tool fields for
+`input`. APIM sends the hosted policy name, not the manifest, Rego modules,
+agent instructions, conversation history or subscription key.
+
+An illustrative HTTP-200 service response, reduced to fields the policy reads:
+
+```json
+{
+  "verdict": "allowed",
+  "acsVerdict": {
+    "decision": "allow"
+  }
+}
+```
+
+APIM reads `acsVerdict.decision` and cross-checks `verdict`. Here
+`umDecision = allow`; missing `reason` and `message` become empty strings.
+It records the input decision, then continues. Source:
+[`moderate.xml:14-40`](../infra/policies/moderate.xml#L14-L40),
+[`49-66`](../infra/policies/moderate.xml#L49-L66).
+
+### C. What the Foundry agent receives
+
+For an input allow, APIM constructs this backend body for
+`POST /openai/v1/responses`:
+
+```json
+{
+  "input": "Where is order 1002?",
+  "agent_reference": {
+    "type": "agent_reference",
+    "name": "contoso-retail-support-agent"
+  }
+}
+```
+
+This is **not** the Unified Moderate request. The message becomes `input`;
+the agent reference comes from `route.f`, not directly from caller input.
+An input transform would replace only the selected message value with
+`umTransformed` before constructing this body. The backend policy removes the
+subscription key header and obtains an Entra token using APIM's identity.
+Source: [`agents-invoke.xml:75-94`](../infra/policies/agents-invoke.xml#L75-L94).
+
+### D. Pre-tool: dissect the inbound JSON-RPC call
+
+Suppose the agent decides to call `lookup_order`. Its project connection sends
+`POST /mcp/support-agent` through APIM, with this JSON-RPC body:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "method": "tools/call",
+  "params": {
+    "name": "lookup_order",
+    "arguments": {
+      "order_id": "1002"
+    }
+  }
+}
+```
+
+| Selection | APIM value | Meaning |
+| --- | --- | --- |
+| URL path `{agent}` | `support-agent` | Route within the connection key's tenant |
+| `$.method` | `tools/call` | Enter the pre-tool branch |
+| `$.id` | Number `7` | Preserve for a synthetic JSON-RPC error result |
+| `$.params.name` | `lookup_order` | `umTool` / moderation `toolName` |
+| `$.params.arguments` | Object `{"order_id":"1002"}` | Serialize to `umToolArgs` and `umContent` |
+| This request's APIM ID | `mcp-example` | Generate `toolCallId = mcp-mcp-example` |
+
+APIM constructs a **new moderation body**, not a copy of the JSON-RPC envelope:
+
+```json
+{
+  "policyId": "contoso-retail-support-agent-v1-0123abcd",
+  "source": "pre_tool_call",
+  "content": "{\"order_id\":\"1002\"}",
+  "context": {
+    "agentId": "contoso-retail/support-agent",
+    "sessionId": "mcp-example",
+    "sequence": 1,
+    "extensions": "{\"tenant_id\":\"contoso-retail\",\"gateway\":\"apim\",\"apim_request_id\":\"mcp-example\"}"
+  },
+  "toolName": "lookup_order",
+  "toolCallId": "mcp-mcp-example"
+}
+```
+
+Notice the extra escaping: `params.arguments` was an object; moderation
+`content` is a string containing that object's JSON. Pre-tool moderation does
+**not** send a separate `toolArguments` field; the fragment adds that field only
+for post-tool calls. The JSON-RPC ID `7` and generated `toolCallId` are different
+identifiers. The MCP request's sequence starts at 1 independently of input.
+
+An illustrative allow response is:
+
+```json
+{
+  "verdict": "allowed",
+  "acsVerdict": {
+    "decision": "allow"
+  }
+}
+```
+
+APIM forwards the JSON-RPC body to the app's `/mcp/` backend, adding the gateway
+secret. For a transform, it would parse the transformed content as JSON and
+replace `params.arguments`, retaining those effective arguments for post-tool
+evaluation. Source: [`mcp.xml:39-87`](../infra/policies/mcp.xml#L39-L87).
+
+### E. Post-tool: dissect the backend result and mask its text
+
+Assume the tool backend returns HTTP 200 with this synthetic JSON-RPC result.
+The contact values below are placeholders; the shape follows the demo lookup:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"order_id\":\"1002\",\"status\":\"shipped\",\"total\":249.0,\"item\":\"Smart watch\",\"customer\":\"Demo customer\",\"email\":\"demo@example.com\",\"phone\":\"<synthetic-phone>\"}"
+      }
+    ],
+    "isError": false
+  }
+}
+```
+
+The outer object is an MCP envelope. `result.content[0].text` is itself a
+**string containing JSON**. APIM does not directly select `$.result.email`;
+there is no such field here. It selects all `result.content` parts whose
+`type` is `text` and concatenates their `text` values **without inserting a
+separator**. It separately reads `result.isError`.
+
+The resulting moderation request is:
+
+```json
+{
+  "policyId": "contoso-retail-support-agent-v1-0123abcd",
+  "source": "post_tool_call",
+  "content": "{\"order_id\":\"1002\",\"status\":\"shipped\",\"total\":249.0,\"item\":\"Smart watch\",\"customer\":\"Demo customer\",\"email\":\"demo@example.com\",\"phone\":\"<synthetic-phone>\"}",
+  "context": {
+    "agentId": "contoso-retail/support-agent",
+    "sessionId": "mcp-example",
+    "sequence": 2,
+    "extensions": "{\"tenant_id\":\"contoso-retail\",\"gateway\":\"apim\",\"apim_request_id\":\"mcp-example\"}"
+  },
+  "toolName": "lookup_order",
+  "toolCallId": "mcp-mcp-example",
+  "toolArguments": "{\"order_id\":\"1002\"}",
+  "toolResultIsError": false
+}
+```
+
+`content` now holds the **tool result**, while `toolArguments` preserves the
+arguments used for the call. The same MCP request's pre/post evaluations share
+`toolCallId` and have sequences 1 and 2. Source:
+[`mcp.xml:96-123`](../infra/policies/mcp.xml#L96-L123),
+[`moderate.xml:30-36`](../infra/policies/moderate.xml#L30-L36).
+
+For a transform, an illustrative reduced service response is:
+
+```json
+{
+  "verdict": "allowed",
+  "acsVerdict": {
+    "decision": "transform",
+    "reason": "contact_fields_masked"
+  },
+  "content": {
+    "order_id": "1002",
+    "status": "shipped",
+    "total": 249.0,
+    "item": "Smart watch",
+    "customer": "Demo customer",
+    "email": "***",
+    "phone": "***"
+  }
+}
+```
+
+The fragment accepts transformed `content` as a string or a non-null JSON
+value; an object is serialized to a compact JSON string. It reads replacement
+content from the service response's **top-level `content`**, not a
+`transform` property in `acsVerdict`. The seeded Rego transform is a policy
+instruction interpreted by Agent Controls, not the response APIM consumes.
+The support policy specifically masks `email` and `phone`, not every personal
+field; the synthetic `customer` field remains unchanged.
+Sources: [`moderate.xml:49-61`](../infra/policies/moderate.xml#L49-L61),
+[`support-guard/policy.rego:59-73`](../app/policies/templates/support-guard/policy.rego#L59-L73).
+
+APIM returns the rewritten MCP result to Foundry:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"order_id\":\"1002\",\"status\":\"shipped\",\"total\":249.0,\"item\":\"Smart watch\",\"customer\":\"Demo customer\",\"email\":\"***\",\"phone\":\"***\"}"
+      }
+    ],
+    "isError": false
+  }
+}
+```
+
+The original text array is replaced with one text part; any
+`result.structuredContent` is removed. With an allow, the original result
+would be returned; with deny/error, APIM would substitute an error result.
+Source: [`mcp.xml:138-162`](../infra/policies/mcp.xml#L138-L162).
+
+### F. What APIM receives from the agent, and how it extracts the answer
+
+After the tool exchange, suppose Foundry returns HTTP 200 with this reduced
+Responses API body. The model's choice of words and use of tools are not
+guaranteed by the gateway:
+
+```json
+{
+  "id": "resp-example",
+  "output": [
+    {
+      "type": "mcp_call",
+      "name": "lookup_order",
+      "arguments": "{\"order_id\":\"1002\"}",
+      "output": "{\"order_id\":\"1002\",\"status\":\"shipped\",\"total\":249.0,\"item\":\"Smart watch\",\"customer\":\"Demo customer\",\"email\":\"***\",\"phone\":\"***\"}",
+      "error": null
+    },
+    {
+      "type": "message",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "Order 1002 has shipped. "
+        },
+        {
+          "type": "output_text",
+          "text": "Contact details were masked."
+        }
+      ]
+    }
+  ],
+  "usage": {
+    "input_tokens": 70,
+    "output_tokens": 20,
+    "total_tokens": 90
+  }
+}
+```
+
+| APIM extraction | Value from this sample | Destination |
+| --- | --- | --- |
+| `$.id` | `resp-example` | Client `response_id` |
+| `$.output[?type == "message"].content[?type == "output_text"].text` | Two strings joined in order | `answer` and output moderation `content` |
+| `$.output[?type == "mcp_call"]` | Tool name, arguments, output, error | Client `tool_calls` summary, not another pre/post check |
+| `$.usage` | Token counts shown above | Client `usage`, passed through |
+
+The answer extraction is equivalent to:
+
+```text
+answer = ""
+for each item in response.output, in order:
+    if item.type != "message": continue
+    for each part in item.content, in order:
+        if part.type == "output_text": answer += part.text
+```
+
+The trailing space in the first text part matters: APIM adds no separator.
+`mcp_call` entries are skipped for answer moderation. Their display summary
+includes `output` truncated to 2,000 characters, while `arguments` is retained
+as a string. Inspecting this summary is **not** the mechanism that enforces
+pre/post-tool checks; those already happened on the separate MCP HTTP request.
+Source: [`agents-invoke.xml:119-152`](../infra/policies/agents-invoke.xml#L119-L152).
+
+### G. Output moderation and the final client envelope
+
+The extracted answer is nonblank, so APIM makes the invoke request's second
+moderation call:
+
+```json
+{
+  "policyId": "contoso-retail-support-agent-v1-0123abcd",
+  "source": "output",
+  "content": "Order 1002 has shipped. Contact details were masked.",
+  "context": {
+    "agentId": "contoso-retail/support-agent",
+    "sessionId": "invoke-example",
+    "sequence": 2,
+    "extensions": "{\"tenant_id\":\"contoso-retail\",\"gateway\":\"apim\",\"apim_request_id\":\"invoke-example\"}"
+  }
+}
+```
+
+The reduced service response for this example is:
+
+```json
+{
+  "verdict": "allowed",
+  "acsVerdict": {
+    "decision": "allow"
+  }
+}
+```
+
+APIM constructs its own HTTP-200 client body; it does not return the raw Foundry
+response. Here is that envelope with complete illustrative decision records:
+
+```json
+{
+  "tenant": "contoso-retail",
+  "agent": "support-agent",
+  "foundry_agent": "contoso-retail-support-agent",
+  "policy": "contoso-retail-support-agent-v1-0123abcd",
+  "version": 1,
+  "response_id": "resp-example",
+  "answer": "Order 1002 has shipped. Contact details were masked.",
+  "decisions": [
+    {
+      "point": "input",
+      "decision": "allow",
+      "reason": "",
+      "message": "",
+      "tenant": "contoso-retail",
+      "agent": "support-agent",
+      "policy": "contoso-retail-support-agent-v1-0123abcd",
+      "version": 1,
+      "latency_ms": 12.0,
+      "tool": null,
+      "request_id": "invoke-example",
+      "api": "agents",
+      "transformed": false
+    },
+    {
+      "point": "output",
+      "decision": "allow",
+      "reason": "",
+      "message": "",
+      "tenant": "contoso-retail",
+      "agent": "support-agent",
+      "policy": "contoso-retail-support-agent-v1-0123abcd",
+      "version": 1,
+      "latency_ms": 11.0,
+      "tool": null,
+      "request_id": "invoke-example",
+      "api": "agents",
+      "transformed": false
+    }
+  ],
+  "tool_calls": [
+    {
+      "name": "lookup_order",
+      "arguments": "{\"order_id\":\"1002\"}",
+      "output": "{\"order_id\":\"1002\",\"status\":\"shipped\",\"total\":249.0,\"item\":\"Smart watch\",\"customer\":\"Demo customer\",\"email\":\"***\",\"phone\":\"***\"}",
+      "error": null
+    }
+  ],
+  "usage": {
+    "input_tokens": 70,
+    "output_tokens": 20,
+    "total_tokens": 90
+  },
+  "request_id": "invoke-example"
+}
+```
+
+Only the invoke request's input/output records appear in its `decisions`.
+Pre/post-tool records belong to `mcp-example` and are sent separately to the
+decision feed and telemetry. A tool call summary is not a tool decision record.
+The output policy transforms or nulls `answer` on transform or deny/error;
+it does not rewrite `tool_calls` or `usage` as part of output moderation.
+Sources: [`agents-invoke.xml:153-195`](../infra/policies/agents-invoke.xml#L153-L195),
+[`moderate.xml:79-107`](../infra/policies/moderate.xml#L79-L107),
+[`129-139`](../infra/policies/moderate.xml#L129-L139).
+
+### H. Deny example: a refund that never reaches the backend
+
+In a **separate** tool request, suppose the agent sends:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 8,
+  "method": "tools/call",
+  "params": {
+    "name": "refund_order",
+    "arguments": {
+      "order_id": "1002",
+      "amount": 249,
+      "reason": "Damaged item"
+    }
+  }
+}
+```
+
+Its full pre-tool moderation request is:
+
+```json
+{
+  "policyId": "contoso-retail-support-agent-v1-0123abcd",
+  "source": "pre_tool_call",
+  "content": "{\"order_id\":\"1002\",\"amount\":249,\"reason\":\"Damaged item\"}",
+  "context": {
+    "agentId": "contoso-retail/support-agent",
+    "sessionId": "mcp-deny-example",
+    "sequence": 1,
+    "extensions": "{\"tenant_id\":\"contoso-retail\",\"gateway\":\"apim\",\"apim_request_id\":\"mcp-deny-example\"}"
+  },
+  "toolName": "refund_order",
+  "toolCallId": "mcp-mcp-deny-example"
+}
+```
+
+The seeded support rule permits only positive refunds up to 100. An
+illustrative reduced Unified Moderate response is:
+
+```json
+{
+  "verdict": "blocked",
+  "acsVerdict": {
+    "decision": "deny",
+    "reason": "refund_over_limit",
+    "message": "Refunds must be greater than zero and at most 100."
+  }
+}
+```
+
+APIM returns **HTTP 200** with the following MCP error result, retaining numeric
+JSON-RPC ID `8`:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 8,
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "Blocked by policy (pre_tool_call): refund_over_limit - Refunds must be greater than zero and at most 100. The tool was not executed."
+      }
+    ],
+    "isError": true
+  }
+}
+```
+
+This is a tool error **inside the MCP result**, not a top-level JSON-RPC
+`error` object or an HTTP-403 tool response. There is no backend tool execution
+and no post-tool evaluation for this short-circuited request. Foundry can
+explain the denial or choose another action; the exact next model response
+is not controlled by this XML. Source:
+[`support-guard/policy.rego:31-44`](../app/policies/templates/support-guard/policy.rego#L31-L44),
+[`mcp.xml:54-70`](../infra/policies/mcp.xml#L54-L70).
+
+### I. Reading transforms, failures and unusual shapes
+
+| Sample received or extracted | How APIM dissects it | Result |
+| --- | --- | --- |
+| HTTP 200, `verdict: "allowed"`, `acsVerdict.decision: "transform"`, non-null top-level `content` | Check consistent verdict, take replacement content | Rewrite the selected message, arguments, tool text or final answer |
+| HTTP 200, `verdict: "allowed"`, `acsVerdict.decision: "deny"` | Verdict and ACS decision disagree | `error`, reason `invalid_verdict`; not an allow |
+| HTTP 200 transform with missing/null `content` | No usable replacement | `error`, reason `invalid_verdict` |
+| HTTP 503 from moderation service | Record `agent_controls_http_503` | Invoke returns 503; MCP returns an error result when handled by the normal decision path |
+| HTTP 400 body containing `does not govern requested source` | Explicit exception | Allow with `not_governed` |
+| Foundry HTTP 200 with no nonblank extracted answer | Skip the output evaluation | No output decision record |
+| MCP HTTP 200 with `{"result":{"content":[]}}` | Joined text is empty | Skip post-tool evaluation |
+| MCP HTTP 200 with non-JSON/SSE body | JSON object parse fails | Replace with an uninspectable-response MCP error result |
+
+The normalized extraction rules above do not imply arbitrary malformed service
+responses are safely parseable; expression failures can take `on-error`.
+For example, the fragment checks that transformed pre-tool content is
+non-null, but the MCP policy must still parse it as JSON before forwarding.
+Source: [`moderate.xml:42-78`](../infra/policies/moderate.xml#L42-L78),
+[`mcp.xml:72-78`](../infra/policies/mcp.xml#L72-L78),
+and [coverage limits](#coverage-limits).
+
+For a simple output-transform illustration, the seeded support rule can turn
+`Contact demo@example.com` into `Contact ***@***` when its safety checks permit
+the output. Unified Moderate's replacement goes into `answer`, not into the
+original Foundry payload or its tool summaries
+([`support-guard/policy.rego:75-96`](../app/policies/templates/support-guard/policy.rego#L75-L96)).
+
+### J. What a decision record retains
+
+Use the `decisions` entries in section G as examples of the app-facing record.
+For the post-tool transform, the corresponding separate record has
+`point: "post_tool_call"`, `api: "mcp"`, `tool: "lookup_order"`,
+`decision: "transform"`, `reason: "contact_fields_masked"`,
+`transformed: true` and `request_id: "mcp-example"`.
+
+The fragment keeps transformed content in `umTransformed` for the policy to
+apply, but removes its internal `content` field before appending the decision
+record. The trace additionally removes `message` and restricts reason/tool
+values. Thus a decision is **not a copy of the submitted moderation payload**;
+request bodies, tool arguments and replacement content are not included in
+that decision record. See [monitoring and correlation](#monitoring-and-correlation)
+for the distinction between the app feed and durable traces.
 
 ## Monitoring and correlation
 
