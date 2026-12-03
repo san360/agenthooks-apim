@@ -8,6 +8,9 @@
     "principalType": { "value": "${AZURE_PRINCIPAL_TYPE=User}" },
     "modelName": { "value": "${MODEL_NAME=gpt-4.1-nano}" },
     "modelVersion": { "value": "${MODEL_VERSION=2025-04-14}" },
-    "webImage": { "value": "${SERVICE_WEB_IMAGE_NAME=}" }
+    "webImage": { "value": "${SERVICE_WEB_IMAGE_NAME=}" },
+    "webAppExists": { "value": "${SERVICE_WEB_RESOURCE_EXISTS=false}" },
+    "appsSubnetNsgId": { "value": "${AZURE_APPS_SUBNET_NSG_ID=}" },
+    "privateEndpointsSubnetNsgId": { "value": "${AZURE_PRIVATE_ENDPOINTS_SUBNET_NSG_ID=}" }
   }
 }

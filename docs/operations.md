@@ -19,6 +19,30 @@
   the admin check. No model or safety keys exist (Entra ID only).
 - The Foundry project connections `apim-<tenant>-<agent>` are created by the app, not by Bicep.
 
+### Redeploy safety
+
+A repeated `azd provision` or `azd up` keeps the live runtime and security settings:
+
+- **App image.** azd sets `SERVICE_WEB_RESOURCE_EXISTS` before provisioning. When the app exists,
+  `infra/modules/app-image.bicep` reads the image it runs and the template reapplies that image,
+  so provisioning never rolls the app back to an older `SERVICE_WEB_IMAGE_NAME`. On a first deploy
+  the app starts on a placeholder image until `azd deploy` pushes the real one.
+- **Subnet NSGs.** Network security groups can be attached to the `apps` and `private-endpoints`
+  subnets outside this template (for example by policy). The `preprovision` hook
+  (`scripts/preprovision.ps1` / `.sh`) reads the attached NSG IDs with read-only Azure CLI calls
+  and stores them as `AZURE_APPS_SUBNET_NSG_ID` and `AZURE_PRIVATE_ENDPOINTS_SUBNET_NSG_ID`; the
+  template re-attaches them by ID and never manages the NSGs or their rules. When the resource
+  group or VNet doesn't exist yet both values are empty. If the lookup fails, or more than one
+  VNet matches the environment, the hook stops the provision instead of detaching the NSGs.
+  A manual `az deployment` outside azd must pass `appsSubnetNsgId` and
+  `privateEndpointsSubnetNsgId`, otherwise it removes the associations.
+- **APIM.** The template declares `legacyPortalStatus: Disabled`, `publicNetworkAccess: Enabled`
+  and disables TLS 1.0/1.1 and SSL 3.0 on the gateway and backend sides, so a redeploy can't
+  re-enable the legacy portal or old protocols.
+- Still rewritten on every provision: the routing named values start empty and the app restores
+  them on startup (a short routing gap), and secret named values are set again from the azd
+  environment.
+
 ## Local run
 
 `scripts/write-env.ps1` (or `write-env.sh`) writes a gitignored `.env` from the azd environment:
