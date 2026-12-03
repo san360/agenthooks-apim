@@ -2,8 +2,10 @@
 
 The app exports FastAPI server spans, outgoing HTTP dependencies (W3C trace context is injected into
 the Playground's calls to APIM) and records from the `agenthooks` logger. Policy decisions are
-recorded by APIM, not by this app. GenAI content recording is disabled in the deployment, so spans
-carry metadata only.
+recorded by APIM, not by this app. GenAI content recording is disabled in the deployment's client
+flags; that does not prove every automatically collected span or attribute is metadata-only, so
+Monitoring reads back only allowlisted fields. App log records carry counts, codes and exception
+types, never response text.
 """
 
 from __future__ import annotations
@@ -37,7 +39,7 @@ def setup_telemetry() -> None:
             log.info("Azure Monitor OpenTelemetry configured")
             return
         except Exception as exc:  # pragma: no cover
-            log.warning("Azure Monitor setup failed: %s", exc)
+            log.warning("Azure Monitor setup failed: %s", type(exc).__name__)
     from opentelemetry.sdk.metrics import MeterProvider
     from opentelemetry.sdk.trace import TracerProvider
 

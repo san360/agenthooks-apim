@@ -106,14 +106,22 @@
     arr.Add(JObject.Parse((string)context.Variables["umRecord"]));
     return arr.ToString(Newtonsoft.Json.Formatting.None);
   }" />
-<!-- Application Insights gets metadata only: no message text, and the reason only when it is a short code. -->
+<!-- Application Insights gets metadata only: no message text; the reason and tool only from closed known sets
+     (keep in sync with REASON_CODES / TOOLS in app/monitoring_history.py). -->
 <trace source="agent-controls" severity="information">
   <message>@{
       var rec = JObject.Parse((string)context.Variables["umRecord"]);
       rec.Remove("message");
+      var reasons = new HashSet<string> { "contact_fields_masked", "content_not_cleared", "email_masked", "external_email_blocked", "external_transfer_blocked", "indirect_prompt_injection", "prompt_injection", "refund_over_limit", "tool_not_permitted", "transfer_over_limit", "unsafe_input", "unsafe_output", "agent_controls_unavailable", "invalid_verdict", "not_governed" };
+      var tools = new HashSet<string> { "lookup_order", "refund_order", "send_email", "fetch_document", "transfer_funds" };
       var reason = (string)rec["reason"];
-      if (!string.IsNullOrEmpty(reason) && !System.Text.RegularExpressions.Regex.IsMatch(reason, "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$")) {
+      bool httpCode = reason != null && reason.Length == 23 && reason.StartsWith("agent_controls_http_") && reason[20] >= '1' && reason[20] <= '5' && Char.IsDigit(reason[21]) && Char.IsDigit(reason[22]);
+      if (!string.IsNullOrEmpty(reason) && !reasons.Contains(reason) && !httpCode) {
         rec["reason"] = "redacted";
+      }
+      var tool = (string)rec["tool"];
+      if (!string.IsNullOrEmpty(tool) && !tools.Contains(tool)) {
+        rec["tool"] = "other";
       }
       return rec.ToString(Newtonsoft.Json.Formatting.None);
     }</message>

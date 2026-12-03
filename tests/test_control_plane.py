@@ -435,3 +435,23 @@ def test_monitoring_history_never_falls_back_to_memory_feed(client, monkeypatch)
                         "error": {"code": "not_configured", "message": r.json()["error"]["message"]}}
     assert client.get("/api/monitoring/trace/" + "0" * 32, headers=h).status_code == 503
     assert client.get("/api/config").json()["appinsights_history"] is False
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_reconcile_logs_counts_not_free_text(client, monkeypatch, caplog, fails):
+    from app import main
+
+    canary = "sensitivecanary Azure said: secret-response-body"
+
+    async def reconcile(_store):
+        if fails:
+            raise RuntimeError(canary)
+        return {"foundry": [], "published": [], "apim": ["agent-policies-t1"], "errors": [f"apim t1: {canary}"]}
+
+    monkeypatch.setattr(apim_sync, "reconcile", reconcile)
+    with caplog.at_level("INFO", logger="agenthooks"):
+        asyncio.run(main._reconcile_once())
+    assert "sensitivecanary" not in caplog.text and "secret-response-body" not in caplog.text
+    assert "reconcile" in caplog.text
+    # The full error stays available to admins through /api/apim/routing (admin-protected).
+    assert any("sensitivecanary" in e for e in main._last_reconcile["errors"])

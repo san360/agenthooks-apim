@@ -37,9 +37,9 @@ def table(rows: list[dict], error: dict | None = None) -> dict:
 
 def decision_row(**kw) -> dict:
     row = {"timestamp": now(), "operation_Id": OP, "point": "pre_tool_call", "decision": "deny",
-           "reason": "tool_not_allowed", "tenant": "contoso-retail", "agent": "support-agent",
+           "reason": "tool_not_permitted", "tenant": "contoso-retail", "agent": "support-agent",
            "policy": "contoso-support-v2", "version": "2", "latency_ms": 41.26, "tool": "lookup_order",
-           "api": "mcp", "request_id": "11111111-2222-3333-4444-555555555555", "req_id": REQ,
+           "api": "mcp", "request_id": "11111111-2222-3333-4444-555555555555", "req_id": REQ, "req_op_id": OP,
            "req_api": "mcp", "req_op": "mcp-post", "req_code": "200", "req_ms": 120.0, "trace_requests": 2}
     row.update(kw)
     return row
@@ -113,13 +113,89 @@ def test_rows_are_reduced_to_allowlisted_metadata(appi):
         customDimensions={"Request-Body": "secret"}, tool="bad tool; drop", version="x")])
     res = run(mh.history(filters()))
     row = res["rows"][0]
-    assert row["reason"] == "redacted" and row["tool"] is None and row["version"] is None
+    assert row["reason"] == "redacted" and row["tool"] == "other" and row["version"] is None
     dumped = json.dumps(res)
     for leaked in ("raw content", "203.0.113.9", "4111", "secret", "Customer said"):
         assert leaked not in dumped
     assert set(row) == {"time", "tenant", "agent", "api", "point", "tool", "decision", "reason", "policy", "version",
                         "latency_ms", "request_id", "operation_id", "correlation", "gateway_request",
                         "gateway_requests_in_trace"}
+
+
+CANARY = "sensitivecanary"  # looks like a valid slug: only closed sets may let values through
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("refund_over_limit", "refund_over_limit"), ("not_governed", "not_governed"),
+    ("agent_controls_http_503", "agent_controls_http_503"), (CANARY, "redacted"), ("tool_not_allowed", "redacted"),
+    ("agent_controls_http_5031", "redacted"), ("agent_controls_http_abc", "redacted"), ("", None), (None, None),
+])
+def test_reason_is_a_closed_set_of_known_codes(value, expected):
+    assert mh._reason(value) == expected
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("refund_order", "refund_order"), ("transfer_funds", "transfer_funds"), (CANARY, "other"), ("", None), (None, None),
+])
+def test_tool_is_shown_only_from_the_tool_catalog(value, expected):
+    assert mh._tool(value) == expected
+
+
+def test_slug_canaries_never_leave_the_history_api(appi):
+    appi["rows"] = table([decision_row(reason=CANARY, tool=CANARY + "_tool")])
+    appi["trace"] = table([{"timestamp": now(3), "rec": "decision", "parent": REQ, "operation_Id": OP,
+                            "point": "pre_tool_call", "decision": "deny", "reason": CANARY, "tool": CANARY,
+                            "latency_ms": 3.0}])
+    assert CANARY not in json.dumps(run(mh.history(filters()))) + json.dumps(run(mh.trace(OP)))
+
+
+def test_reason_codes_cover_every_template_reason_and_match_the_apim_trace():
+    rego = "".join(p.read_text() for p in (ROOT / "app/policies/templates").rglob("*.rego"))
+    assert set(re.findall(r'"reason":\s*"([a-z_]+)"', rego)) <= mh.REASON_CODES
+    trace = re.search(r'<trace source="agent-controls".*?</trace>', (ROOT / "infra/policies/moderate.xml").read_text(),
+                      re.S).group(0)
+    lists = re.findall(r'new HashSet<string> \{([^}]*)\}', trace)
+    sets = [set(re.findall(r'"([a-z_]+)"', x)) for x in lists]
+    assert sets == [set(mh.REASON_CODES), set(mh.TOOLS)]
+    from app.agent.tools import TOOL_SCHEMAS
+    assert mh.TOOLS == frozenset(TOOL_SCHEMAS)
+
+
+def test_exact_correlation_requires_operation_and_parent_ids():
+    assert mh.sanitize_row(decision_row())["correlation"] == "exact"
+    other_op = mh.sanitize_row(decision_row(req_op_id="f" * 32))
+    assert other_op["correlation"] == "unlinked" and other_op["gateway_request"] is None
+    assert mh.sanitize_row(decision_row(req_op_id=None))["correlation"] == "unlinked"
+    for q in (mh.rows_kql(filters()), mh.summary_kql(filters())):
+        assert "$left.operation_Id == $right.req_op_id" in q
+        assert "$left.operation_ParentId == $right.req_id" in q
+
+
+def test_trace_does_not_link_to_a_request_beyond_the_row_limit(appi):
+    filler = [{"timestamp": now(2), "rec": "gateway_call", "id": "%016x" % i, "parent": "", "target": "x",
+               "result": "200", "duration_ms": 1.0} for i in range(mh.TRACE_LIMIT)]
+    appi["trace"] = table([{"timestamp": now(3), "rec": "decision", "parent": REQ, "operation_Id": OP,
+                            "point": "input", "decision": "allow", "reason": "", "latency_ms": 1.0}] + filler +
+                          [{"timestamp": now(1), "rec": "gateway_request", "id": REQ, "parent": ""}])
+    t = run(mh.trace(OP))
+    assert t["truncated"] and not t["gateway_requests"]
+    assert t["decisions"][0]["correlation"] == "unlinked" and t["decisions"][0]["from_span_id"] is None
+
+
+@pytest.mark.parametrize("bad", ["inf", "-inf", "nan", "1e400", float("inf")])
+def test_non_finite_numbers_are_dropped(bad):
+    assert mh._num(bad) is None and mh._int(bad) is None
+    row = mh.sanitize_row(decision_row(latency_ms=bad, version=bad, req_ms=bad, trace_requests=bad))
+    assert row["latency_ms"] is None and row["version"] is None and row["gateway_request"]["duration_ms"] is None
+    json.dumps(row, allow_nan=False)
+
+
+def test_only_the_configured_app_host_is_the_control_plane_app(monkeypatch):
+    monkeypatch.setattr(settings, "app_hostname", "app-demo.region.azurecontainerapps.io")
+    assert mh.classify_target("https://app-demo.region.azurecontainerapps.io/api/x") == "control-plane-app"
+    assert mh.classify_target("someone-else.region.azurecontainerapps.io") == "other"
+    monkeypatch.setattr(settings, "app_hostname", "")
+    assert mh.classify_target("app-demo.region.azurecontainerapps.io") == "other"
 
 
 def test_correlation_is_exact_only_with_an_observed_parent_request(appi):
@@ -205,3 +281,48 @@ def test_apim_trace_and_diagnostic_are_metadata_only():
     bicep = (ROOT / "infra/modules/apim.bicep").read_text()
     diag = bicep[bicep.index("resource diag"):]
     assert "logClientIp: false" in diag and "'subscription-key'" in diag and "bytes: 0" in diag
+
+
+def _blank_policy_expressions(text: str) -> str:
+    """Replace @(...)/@{...} policy expressions, which rawxml keeps unescaped, with a token."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        if text[i] == "@" and i + 1 < n and text[i + 1] in "({":
+            open_ch = text[i + 1]
+            close_ch = ")" if open_ch == "(" else "}"
+            depth, j = 0, i + 1
+            while j < n:
+                ch = text[j]
+                if ch == '"':
+                    j += 1
+                    while j < n and text[j] != '"':
+                        j += 2 if text[j] == "\\" else 1
+                elif ch == "'":
+                    j += 3 if text[j + 1] != "\\" else 4
+                    continue
+                elif ch == "/" and text[j + 1] == "/":
+                    j = text.index("\n", j)
+                    continue
+                elif ch == open_ch:
+                    depth += 1
+                elif ch == close_ch:
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            out.append("EXPR")
+            i = j + 1
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+@pytest.mark.parametrize("name", ["moderate.xml"])
+def test_rawxml_fragment_is_well_formed_outside_expressions(name):
+    import xml.etree.ElementTree as ET
+
+    body = _blank_policy_expressions((ROOT / "infra/policies" / name).read_text(encoding="utf-8"))
+    root = ET.fromstring("<fragment>" + body + "</fragment>")
+    trace = root.find(".//trace[@source='agent-controls']")
+    assert trace is not None and trace.find("message") is not None

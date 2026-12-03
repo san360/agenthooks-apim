@@ -235,11 +235,14 @@
       <div class="scroll"><table id="decisionsTable"></table></div></div>
     <div class="panel" id="monTracePanel" hidden><h2>Trace <span class="mono small" id="monTraceId"></span>
       <button id="monTraceClose" class="small">close</button></h2><div id="monTrace"></div></div>
-    <p class="muted small">Exact correlation means the decision's parent is the APIM request that evaluated it. Foundry and
+    <p class="muted small">Exact correlation means the decision shares the trace (operation) id with an APIM request and its
+      parent is that request. Foundry and
       Content Safety internal spans are not exported, so a trace shows only what APIM observed: its requests, its calls to
       Agent Controls, Foundry and the control plane, and its decisions. MCP calls without a propagated trace context appear as
-      separate traces. Records written before message redaction may still contain message text in Application Insights; they
-      are not deleted (retention applies) and are never displayed here.</p>
+      separate traces. Records written before redaction may still contain message text, free-text reasons or other
+      fields in Application Insights; they are not deleted and stay until table retention expires (90 days for the
+      App Insights tables as configured), and are never displayed here. Reasons outside the known codes show as
+      <span class="mono">redacted</span>, unknown tools as <span class="mono">other</span>.</p>
   </section>
 
   <!-- TENANTS -->
