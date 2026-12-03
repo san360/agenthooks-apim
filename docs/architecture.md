@@ -1,5 +1,15 @@
 # Architecture
 
+## Diagrams and policy walkthrough
+
+See the [diagram gallery and APIM policy walkthrough](apim-policies.md) for three
+editable draw.io diagrams with PNG/SVG exports: [architecture](apim-policies.md#1-architecture),
+[invocation and MCP flow](apim-policies.md#2-how-the-gateway-knows-pre-tool-versus-post-tool),
+and [policy scopes and tenant isolation](apim-policies.md#3-scopes-and-tenant-isolation).
+The walkthrough cites the implementing source lines and distinguishes gateway
+checks from native Foundry hooks, including streaming/non-text coverage limits
+and the product-policy bypass for broader subscription keys.
+
 ## Components
 
 | Component | Role |

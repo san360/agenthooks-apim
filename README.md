@@ -38,7 +38,10 @@ the gateway cannot see the model calls inside Foundry, and hosted Unified Modera
 the four sources above. If Agent Controls fails or returns an unusable verdict, APIM fails closed
 (503). A point the agent's policy does not govern passes with reason `not_governed`.
 
-Details: [architecture](docs/architecture.md) · [operations and limits](docs/operations.md) ·
+**Diagrams:** [architecture, policy flow and tenant isolation](docs/apim-policies.md#diagram-gallery)
+(editable draw.io sources plus PNG/SVG exports).
+
+Details: [architecture](docs/architecture.md) · [APIM policy execution and scopes](docs/apim-policies.md) · [operations and limits](docs/operations.md) ·
 [monitoring queries](docs/monitoring.kql).
 
 ## Concepts
