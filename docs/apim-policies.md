@@ -60,7 +60,73 @@ authentication boundary, not a claim that the Container App is network-private
 
 ### 2. How the gateway knows pre-tool versus post-tool
 
-![Flow: input and output checks on agent invocation, with pre-tool and post-tool checks on separate MCP requests](diagrams/policy-flow.png)
+#### One MCP request, two gateway stages
+
+**Yes: pre-tool enforcement runs in APIM's inbound policy before APIM forwards
+the MCP request to the tool backend. Post-tool enforcement runs in APIM's
+outbound policy after the backend has executed and responded, but before APIM
+returns the tool result to Foundry.** It is not a check after the outbound
+response has already left the gateway.
+
+Here, **inbound and outbound are from APIM's perspective**. Foundry is the MCP
+client; the app's MCP server is the backend:
+
+```text
+ONE MCP tools/call HTTP exchange
+
+Foundry agent
+    | POST /mcp/{agent}: method=tools/call, params.arguments
+    v
+APIM INBOUND: pre_tool_call -> Unified Moderate -> enforce verdict
+    | Only allow / valid transform continues
+    v
+MCP backend: execute the tool
+    | HTTP response carrying the tool result
+    v
+APIM OUTBOUND: post_tool_call -> Unified Moderate -> enforce verdict
+    | Return original / transformed result, or substitute an error result
+    v
+Foundry agent receives the result
+```
+
+| Stage | What APIM does | Has the tool executed? |
+| --- | --- | --- |
+| Receive request: `inbound` | Parse `method == "tools/call"`; set `umPoint = pre_tool_call`; submit arguments for moderation and wait for its response | No |
+| Forward to backend | On allow, forward; on transform, rewrite arguments then forward. On deny/error, return an MCP error immediately and stop the pipeline | Only if the request reaches the backend |
+| Receive backend response: `outbound` | For an eligible HTTP-200 JSON text result, set `umPoint = post_tool_call`; moderate the returned text and wait for its verdict | Yes |
+| Return response to Foundry | Allow original result, return rewritten text, or discard the original result and substitute an MCP error | Yes; a post-tool block cannot undo execution |
+
+APIM enforces the decision through **control flow**, not just logging: the
+inbound deny/error branch uses `return-response`, so no backend request or
+post-tool evaluation follows. The outbound deny/error branch replaces the
+result before it reaches Foundry. These MCP policy denials use HTTP 200 with
+`result.isError: true`, not an HTTP-403 response.
+
+The outbound policy knows this was a tool call because the inbound policy
+saved `rpcMethod` and tool metadata in **the same request's APIM context**.
+It checks that saved `rpcMethod` plus the backend HTTP status, then extracts
+the response text; it does not wait for a second MCP request or a native
+Foundry post-tool callback.
+
+Thus, one eligible tool exchange normally makes **two additional moderation
+HTTP calls**, one from inbound and one from outbound. These are calls to
+Unified Moderate, not two executions of the tool. A pre-tool block stops after
+the first evaluation. Other MCP methods do not trigger these checks, and
+post-tool evaluation requires the supported response shape described under
+[coverage limits](#coverage-limits).
+
+This MCP exchange is separate from the outer `POST /agents/invoke` exchange:
+that outer request has its own inbound **input** and outbound **output**
+checks. Do not equate an agent's final answer with a tool's result.
+
+Implementation:
+[`mcp.xml:34-78`](../infra/policies/mcp.xml#L34-L78) (inbound selection and stop),
+[`94-123`](../infra/policies/mcp.xml#L94-L123) (outbound selection),
+[`138-162`](../infra/policies/mcp.xml#L138-L162) (result replacement).
+
+![Flow: input/output checks on agent invocation; pre/post-tool checks on the request/response legs of one separate MCP exchange](diagrams/policy-flow.png)
+
+#### Selecting the intervention point
 
 **The policy chooses the label.** `umPoint` is an APIM variable, set explicitly
 by the enforcing XML. The shared fragment copies it into the Unified Moderate
@@ -396,6 +462,10 @@ Source: [`agents-invoke.xml:75-94`](../infra/policies/agents-invoke.xml#L75-L94)
 
 ### D. Pre-tool: dissect the inbound JSON-RPC call
 
+This is the **request leg** of one MCP exchange. Section E is the **response
+leg of that same exchange**, not a second tool call; see
+[one MCP request, two gateway stages](#one-mcp-request-two-gateway-stages).
+
 Suppose the agent decides to call `lookup_order`. Its project connection sends
 `POST /mcp/support-agent` through APIM, with this JSON-RPC body:
 
@@ -463,6 +533,10 @@ replace `params.arguments`, retaining those effective arguments for post-tool
 evaluation. Source: [`mcp.xml:39-87`](../infra/policies/mcp.xml#L39-L87).
 
 ### E. Post-tool: dissect the backend result and mask its text
+
+The inbound check in section D has already allowed the request through and
+the tool has now executed. APIM is processing the returning backend response
+in its **outbound** policy, before forwarding that response to Foundry.
 
 Assume the tool backend returns HTTP 200 with this synthetic JSON-RPC result.
 The contact values below are placeholders; the shape follows the demo lookup:

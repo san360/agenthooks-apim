@@ -77,6 +77,15 @@ do not use that configuration for a shared deployment.
 
 Other MCP methods (`initialize`, `tools/list`, notifications) pass through without moderation.
 
+For one MCP `tools/call`, **pre-tool** enforcement happens in APIM's **inbound**
+policy after receiving the request but before forwarding it to the tool server.
+**Post-tool** enforcement happens in APIM's **outbound** policy after the server
+has executed and responded but before the result returns to Foundry. These are
+the two legs of the **same MCP HTTP exchange**, not two MCP requests. A pre-tool
+block prevents execution; a post-tool block discards the result but cannot undo
+execution. See the [explicit request/response sequence](apim-policies.md#one-mcp-request-two-gateway-stages)
+for how the gateway waits for moderation and enforces each verdict.
+
 The fragment `infra/policies/moderate.xml` builds the Unified Moderate request:
 `policyId`, `source` (the point), `content`, and for tool points `toolName`, `toolCallId`,
 `toolArguments`, `toolResultIsError`; `context` carries only `agentId` (`<tenant>/<agent>`),
