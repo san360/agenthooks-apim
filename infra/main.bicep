@@ -29,8 +29,17 @@ param appAdminKey string
 @metadata({ azd: { type: 'generate', config: { length: 40, noSpecial: true } } })
 param apimSharedSecret string
 
-@description('Container image of the web service (set by azd after the first deploy).')
+@description('Container image of the web service, used only when the app does not exist yet (set by azd after a deploy).')
 param webImage string = ''
+
+@description('Whether the web container app already exists (azd sets SERVICE_WEB_RESOURCE_EXISTS). When true, provisioning keeps the running image.')
+param webAppExists bool = false
+
+@description('NSG already associated with the apps subnet, preserved on redeploy (discovered by the preprovision hook; empty = none).')
+param appsSubnetNsgId string = ''
+
+@description('NSG already associated with the private-endpoints subnet, preserved on redeploy (empty = none).')
+param privateEndpointsSubnetNsgId string = ''
 
 @description('APIM publisher email (required by APIM; use a placeholder or your own address).')
 param publisherEmail string = 'admin@contoso.example'
@@ -58,6 +67,8 @@ module core 'modules/core.bicep' = {
     tags: tags
     token: token
     logAnalyticsWorkspaceId: monitoring.outputs.logAnalyticsWorkspaceId
+    appsSubnetNsgId: appsSubnetNsgId
+    privateEndpointsSubnetNsgId: privateEndpointsSubnetNsgId
   }
 }
 
@@ -111,6 +122,12 @@ module roles 'modules/roles.bicep' = {
   }
 }
 
+module appImage 'modules/app-image.bicep' = {
+  scope: rg
+  name: 'app-image'
+  params: { name: appName, exists: webAppExists }
+}
+
 module app 'modules/app.bicep' = {
   scope: rg
   name: 'app'
@@ -124,7 +141,8 @@ module app 'modules/app.bicep' = {
     identityClientId: core.outputs.identityClientId
     registryServer: core.outputs.registryLoginServer
     apimName: apim.outputs.name
-    image: webImage
+    // A running image wins over SERVICE_WEB_IMAGE_NAME, which can lag behind the last deploy.
+    image: !empty(appImage.outputs.image) ? appImage.outputs.image : webImage
     adminKey: appAdminKey
     sharedSecret: apimSharedSecret
     env: {

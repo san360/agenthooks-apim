@@ -2,6 +2,15 @@ param location string
 param tags object
 param token string
 param logAnalyticsWorkspaceId string
+@description('NSG currently associated with the apps subnet (empty = none). Discovered by scripts/preprovision.')
+param appsSubnetNsgId string = ''
+@description('NSG currently associated with the private-endpoints subnet (empty = none).')
+param privateEndpointsSubnetNsgId string = ''
+
+// The subnets are declared inline, so every deploy rewrites them: an NSG associated outside this
+// template (for example by policy) would be detached unless it is passed back in.
+var appsNsg = empty(appsSubnetNsgId) ? {} : { networkSecurityGroup: { id: appsSubnetNsgId } }
+var privateEndpointsNsg = empty(privateEndpointsSubnetNsgId) ? {} : { networkSecurityGroup: { id: privateEndpointsSubnetNsgId } }
 
 resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
   name: 'id-web-${token}'
@@ -28,14 +37,14 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-01-01' = {
     subnets: [
       {
         name: 'apps'
-        properties: {
+        properties: union({
           addressPrefix: '10.40.0.0/23'
           delegations: [{ name: 'apps', properties: { serviceName: 'Microsoft.App/environments' } }]
-        }
+        }, appsNsg)
       }
       {
         name: 'private-endpoints'
-        properties: { addressPrefix: '10.40.2.0/27' }
+        properties: union({ addressPrefix: '10.40.2.0/27' }, privateEndpointsNsg)
       }
     ]
   }

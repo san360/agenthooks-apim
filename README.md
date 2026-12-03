@@ -82,6 +82,9 @@ Blob for state), ACR and Application Insights. On startup the deployed app seeds
 publishes v1 for every agent, creates the Foundry agents and their connections, and writes the APIM
 routing. Allow about 90 seconds after a deploy before using the UI.
 
+Re-running `azd provision` or `azd up` keeps the running app image and any network security
+groups attached to the VNet subnets; see [Redeploy safety](docs/operations.md#redeploy-safety).
+
 Open `SERVICE_WEB_URI`, then put the admin key in the header field. Read it with:
 
 ```powershell

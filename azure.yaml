@@ -14,6 +14,14 @@ services:
       path: Dockerfile
       remoteBuild: true
 hooks:
+  # Must not continue on error: it keeps externally associated subnet NSGs on redeploy.
+  preprovision:
+    windows:
+      shell: pwsh
+      run: ./scripts/preprovision.ps1
+    posix:
+      shell: sh
+      run: ./scripts/preprovision.sh
   postprovision:
     windows:
       shell: pwsh
