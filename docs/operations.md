@@ -31,9 +31,14 @@ A repeated `azd provision` or `azd up` keeps the live runtime and security setti
   subnets outside this template (for example by policy). The `preprovision` hook
   (`scripts/preprovision.ps1` / `.sh`) reads the attached NSG IDs with read-only Azure CLI calls
   and stores them as `AZURE_APPS_SUBNET_NSG_ID` and `AZURE_PRIVATE_ENDPOINTS_SUBNET_NSG_ID`; the
-  template re-attaches them by ID and never manages the NSGs or their rules. When the resource
-  group or VNet doesn't exist yet both values are empty. If the lookup fails, or more than one
-  VNet matches the environment, the hook stops the provision instead of detaching the NSGs.
+  template re-attaches them by ID and never manages the NSGs or their rules. Both values are left
+  empty only when the environment is demonstrably new: the resource group doesn't exist or holds
+  no resources. The hook stops the provision instead of risking a detach when an Azure CLI call
+  fails, more than one `vnet-*` VNet exists in the resource group, the resource group has
+  resources but no VNet, or the VNet lacks the `apps` or `private-endpoints` subnet. After
+  checking that nothing needs preserving (for example after a first provision that failed
+  part-way), run `azd env set AZURE_NSG_DISCOVERY_ALLOW_MISSING true` to let the last two cases
+  continue; it doesn't affect the other checks.
   A manual `az deployment` outside azd must pass `appsSubnetNsgId` and
   `privateEndpointsSubnetNsgId`, otherwise it removes the associations.
 - **APIM.** The template declares `legacyPortalStatus: Disabled`, `publicNetworkAccess: Enabled`
